@@ -20,6 +20,12 @@ module tb_cim_fuzz;
     reg [31:0] expect_r, acc;
     integer n, i, errors, ops, cnt;
 
+    // clock gating: word 5's gated clock and the flags' must pulse exactly
+    // once per operation that writes them, and never otherwise
+    integer edges_w5 = 0, edges_f = 0, want_w5 = 0, want_f = 0;
+    always @(posedge dut.g_word[5].gck) if (!reset) edges_w5 = edges_w5 + 1;
+    always @(posedge dut.gclk_f)        if (!reset) edges_f  = edges_f + 1;
+
     function [31:0] pick;
         input integer r;
         case (r % 8)
@@ -81,6 +87,8 @@ module tb_cim_fuzz;
             commit = !bad;
             @(negedge clk);
             // the model's state change
+            if (!bad && (funct == 2 || (funct == 0 && idx[5:0] == 5))) want_w5 = want_w5 + 1;
+            if (!bad && (funct == 3 || funct == 4)) want_f = want_f + 1;
             if (!bad) case (funct)
                 0: mw[idx[5:0]] = val;
                 2: for (i = 0; i < 64; i = i + 1) mw[i] = mw[i] + val;
@@ -98,6 +106,13 @@ module tb_cim_fuzz;
             if (dut.flag !== mflag) begin $display("FAIL n=%0d flags", n); errors = errors + 1; end
             if (errors > 20) n = 1 << 30;
         end
+        if (edges_w5 !== want_w5 || edges_f !== want_f) begin
+            $display("FAIL clock gating: word 5 got %0d edges (want %0d), flags %0d (want %0d)",
+                     edges_w5, want_w5, edges_f, want_f);
+            errors = errors + 1;
+        end else
+            $display("clock gating: word 5 clocked %0d times, flags %0d times, in %0d operations",
+                     edges_w5, edges_f, ops);
         if (errors == 0) $display("ALL AXISA CIM FUZZ TESTS PASSED (%0d operations)", ops);
         else $display("%0d AXISA CIM FUZZ MISMATCHES", errors);
         $finish;

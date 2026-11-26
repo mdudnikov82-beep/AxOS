@@ -1377,8 +1377,18 @@ of not moving the data. `sw/cim_test.axasm` (`tb/tb_cim.v`) checks every
 operation, the `ILLEGAL` index, the no-write-while-stalled rule and an
 IRQ in each of `SUM`'s three cycles; 8 of 8 mutants killed.
 `tb/tb_cim_fuzz.v` runs the block alone against a behavioral model
-(20,000 random operations, edge values for FINDLT's signed overflow). The
-cycle-for-cycle comparison with ordinary code on the same core is in
+(20,000 random operations, edge values for FINDLT's signed overflow).
+
+Those flip-flops are clock-gated (`rtl/clock_gate.v`, 67 gates: one per
+word, the flags, each tree level): a PUT clocks one word, ADD all 64,
+FINDEQ/FINDLT the flags, SUM the tree - otherwise they see no clock edge.
+On sky130 (2026-11-25) the ungated block had raised the core's power
+from 13.6 to 16.1 mW, almost all of it clock power. On sky130 the gate is
+the library's ICG cell (`AXISA_SKY130_ICG` in the asic/ and tinytapeout/
+configs), on FPGA the clock passes straight through, and in simulation a
+latch + AND model runs in every test; the fuzz test checks that word 5
+and the flags get exactly one clock edge per operation that writes them.
+The cycle-for-cycle comparison with ordinary code on the same core is in
 `hardware/bench/README.md` ("Von Neumann vs compute-in-memory").
 
 ## Memory tagging (v2.1 step 1, MTE-style)

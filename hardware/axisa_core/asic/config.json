@@ -13,10 +13,12 @@
         "dir::../rtl/fp_div.v",
         "dir::../rtl/lfsr.v",
         "dir::../rtl/cim.v",
+        "dir::../rtl/clock_gate.v",
         "dir::../rtl/mmu.v",
         "dir::../rtl/cpu_core.v",
         "dir::cpu_core_top.v"
     ],
+    "VERILOG_DEFINES": ["AXISA_SKY130_ICG"],
     "CLOCK_PORT": "clk",
     "CLOCK_PERIOD": 100,
     "FP_SIZING": "relative",

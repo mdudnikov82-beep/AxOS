@@ -162,7 +162,7 @@ CIM fight (from `hardware/bench`; the iverilog line is the AxISA core's file lis
 
 ```
 python gen_bench_cim.py
-iverilog -o cim/bench.vvp ../axisa_core/rtl/{alu,regbank,instr_mem,data_mem,control_unit,fp_addsub,fp_addsub2,fp_mul,fp_mul2,reunit_rom,fp_sqrt,fp_div,lfsr,cim,cpu_core,mmu}.v cim/tb_cim_bench.v && vvp cim/bench.vvp
+iverilog -o cim/bench.vvp ../axisa_core/rtl/{alu,regbank,instr_mem,data_mem,control_unit,fp_addsub,fp_addsub2,fp_mul,fp_mul2,reunit_rom,fp_sqrt,fp_div,lfsr,cim,clock_gate,cpu_core,mmu}.v cim/tb_cim_bench.v && vvp cim/bench.vvp
 ```
 
 AxISA's count is checked by `tb/tb_su3mul.v` (`python run_sim.py su3mul`

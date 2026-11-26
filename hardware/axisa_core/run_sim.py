@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = [
     "rtl/alu.v", "rtl/regbank.v", "rtl/instr_mem.v", "rtl/data_mem.v",
     "rtl/control_unit.v", "rtl/fp_addsub.v", "rtl/fp_addsub2.v", "rtl/fp_mul.v", "rtl/fp_mul2.v", "rtl/reunit_rom.v", "rtl/fp_sqrt.v",
-    "rtl/fp_div.v", "rtl/lfsr.v", "rtl/cim.v", "rtl/cpu_core.v", "rtl/mmu.v",
+    "rtl/fp_div.v", "rtl/lfsr.v", "rtl/cim.v", "rtl/clock_gate.v", "rtl/cpu_core.v", "rtl/mmu.v",
 ]
 NOC = ["rtl/shared_mem_backing.v", "rtl/router.v",
        "rtl/noc_core_adapter.v", "rtl/noc_mem_adapter.v"]
@@ -230,7 +230,7 @@ FAST_TESTS = [
       "tohost=342, translated STORE/LOAD + recoverable page fault", asm=[axasm("mmu_test")]),
     T("cim_fuzz", "tb/tb_cim_fuzz.v", "ALL AXISA CIM FUZZ TESTS PASSED",
       "rtl/cim.v vs a behavioral model, 20000 random ops incl. signed-overflow compares",
-      src=["rtl/cim.v"]),
+      src=["rtl/cim.v", "rtl/clock_gate.v"]),
     T("cim_0", "tb/tb_cim.v", "ALL AXISA CIM TESTS PASSED",
       "v2.4: compute-in-memory - all 8 ops on 64 words, ILLEGAL index, IRQ in SUM cycle 0",
       asm=[axasm("cim_test")], plusargs=("+IRQ_PHASE=0",)),
