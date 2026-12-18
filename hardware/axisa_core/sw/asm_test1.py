@@ -251,12 +251,13 @@ def hop(funct, d, reg):
 
 
 # v2.4: CIM - compute-in-memory block. funct 0 PUT 1 GET 2 ADD 3 FINDEQ
-# 4 FINDLT 5 FIRST 6 SUM 7 SUMF; nd = result, ns = index, nt = value (all N)
+# 4 FINDLT 5 FIRST 6 SUM 7 SUMF; v2.5 (ext bit 14): 8 NBR 9 MULS 10 ADDAT;
+# nd = result, ns = index, nt = value (all N)
 OP_CIM = 0b11100
 
 
 def cim(funct, nd, ns, nt):
-    return (OP_CIM << 27) | (funct << 24) | (nd << 21) | (ns << 18) | (nt << 15)
+    return (OP_CIM << 27) | ((funct & 7) << 24) | (nd << 21) | (ns << 18) | (nt << 15) | ((funct >> 3) << 14)
 
 
 def write_hex(program, out_path):

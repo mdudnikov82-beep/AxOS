@@ -1,4 +1,4 @@
-// CIM - compute-in-memory block (AxISA v2.4, docs/ISA.md "CIM").
+// CIM - compute-in-memory block (AxISA v2.4 + v2.5, docs/ISA.md "CIM").
 //
 // A von Neumann core moves every word through one port: to add x to 64
 // words it LOADs, adds and STOREs 64 times. Here the memory does it
@@ -8,7 +8,7 @@
 // CIM.SUM/SUMF add them up through a 4-ary adder tree in 3 cycles.
 // Only N registers talk to it (like memory - the confinement rule).
 //
-// funct (instr[26:24]):
+// funct = {instr[14], instr[26:24]}:
 //   0 PUT    w[ns] = nt                       (ns >= 64 -> ILLEGAL)
 //   1 GET    nd = w[ns]                       (ns >= 64 -> ILLEGAL)
 //   2 ADD    w[i] += nt for every i
@@ -17,50 +17,98 @@
 //   5 FIRST  nd = lowest i with flag[i], or 0xFFFFFFFF if none
 //   6 SUM    nd = sum of all w[i] (mod 2^32), 3 cycles
 //   7 SUMF   nd = sum of the flagged w[i], 3 cycles
+// v2.5 - the 64 words as a periodic 8x8 lattice, i = 8y + x:
+//   8 NBR    w[x,y] = w[x-1,y] + w[x+1,y] + w[x,y-1] + w[x,y+1]
+//            (mod 8 - a torus; every word at once, from the old values), 4 cycles
+//   9 MULS   w[i] = floor(w[i] * c / 2^16), c = nt[15:0] (Q0.16, 0 <= c < 1),
+//            16 cycles  (nt[31:16] != 0 -> ILLEGAL)
+//  10 ADDAT  w[ns] += nt, one word        (ns >= 64 -> ILLEGAL)
+// (11..15 are rejected by the decoder.)
 //
 // The words and flags are cleared by reset (not by `initial`, which
-// synthesis drops - the MTE tag-memory lesson). State changes only on
-// `commit` (the instruction really retires: not stalled, not trapped).
+// synthesis drops - the MTE tag-memory lesson). The words and flags
+// change only on `commit` (the instruction really retires: not stalled,
+// not trapped); NBR/MULS work in the accumulators `a` while the core is
+// stalled and write the words on their last cycle, which is the commit.
 //
-// Clock gating (clock_gate.v): each word, the flags and each SUM tree
-// level get the clock only in a cycle that writes them - PUT wakes one
-// word, ADD all 64, FINDEQ/FINDLT the flags, SUM the tree. In a program
-// that never uses CIM its 2.8k flip-flops see no clock edge at all.
+// Clock gating (clock_gate.v): each word, the flags, the accumulators and
+// each SUM tree level get the clock only in a cycle that writes them -
+// PUT/ADDAT wake one word, ADD/NBR/MULS all 64, FINDEQ/FINDLT the flags,
+// SUM the tree, NBR/MULS the accumulators. In a program that never uses
+// CIM its flip-flops see no clock edge at all.
 `timescale 1ns/1ps
 
 module cim (
     input  wire        clk,
     input  wire        reset,
     input  wire        active,   // a CIM instruction is in the execute cycle
-    input  wire [2:0]  funct,
+    input  wire [3:0]  funct,
     input  wire        commit,   // ... and it retires this cycle
-    input  wire        run,      // the core is not halted (the SUM tree may advance)
-    input  wire [31:0] idx,      // N[ns]: word index for PUT/GET
-    input  wire [31:0] val,      // N[nt]: value for PUT/ADD/FINDEQ/FINDLT
+    input  wire        run,      // the core is not halted (multi-cycle ops may advance)
+    input  wire [31:0] idx,      // N[ns]: word index for PUT/GET/ADDAT
+    input  wire [31:0] val,      // N[nt]: value for PUT/ADD/FINDEQ/FINDLT/ADDAT, c for MULS
     output wire [31:0] result,   // for GET/FINDEQ/FINDLT/FIRST/SUM/SUMF
-    output wire        bad,      // PUT/GET index out of range
-    output wire        stall     // SUM/SUMF still adding
+    output wire        bad,      // PUT/GET/ADDAT index out of range, MULS c >= 1
+    output wire        stall     // SUM/SUMF/NBR/MULS still working
 );
     localparam WORDS = 64;
-    localparam F_PUT = 3'd0, F_GET = 3'd1, F_ADD = 3'd2, F_FINDEQ = 3'd3,
-               F_FINDLT = 3'd4, F_FIRST = 3'd5, F_SUM = 3'd6, F_SUMF = 3'd7;
+    localparam F_PUT = 4'd0, F_GET = 4'd1, F_ADD = 4'd2, F_FINDEQ = 4'd3,
+               F_FINDLT = 4'd4, F_FIRST = 4'd5, F_SUM = 4'd6, F_SUMF = 4'd7,
+               F_NBR = 4'd8, F_MULS = 4'd9, F_ADDAT = 4'd10;
 
     wire [31:0]     w [0:WORDS-1];  // g_word[i].q
+    wire [31:0]     a [0:WORDS-1];  // g_word[i].acc
     reg [WORDS-1:0] flag;
 
+    // ---- the NBR / MULS sequencer ----
+    // step 0 is the instruction's first cycle (from idle); the last step
+    // (3 for NBR, 15 for MULS) is the commit cycle that writes the words.
+    wire       is_nbr  = active && (funct == F_NBR);
+    wire       is_muls = active && (funct == F_MULS);
+    wire       is_seq  = is_nbr || is_muls;
+    reg        sq_busy;
+    reg  [3:0] sq_k;
+    wire [3:0] step    = sq_busy ? sq_k : 4'd0;
+    wire [3:0] last    = is_nbr ? 4'd3 : 4'd15;
+    wire       sq_last = (step == last);
+    // a MULS with an illegal c traps instead: it must not start (or stall)
+    wire       sq_go   = is_seq && !sq_busy && run && !bad;
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            sq_busy <= 1'b0; sq_k <= 4'd0;
+        end else if (run) begin
+            if (sq_go)                  begin sq_busy <= 1'b1; sq_k <= 4'd1; end
+            else if (sq_busy && sq_last) sq_busy <= 1'b0;
+            else if (sq_busy)            sq_k <= sq_k + 4'd1;
+        end
+    end
+
     // ---- every word computes on itself, at once ----
-    // One adder per word does both jobs: w + val for ADD, w - val for
-    // FINDLT (w < val, signed, is the sign of the difference corrected for
-    // overflow) - half the adders of a separate adder and comparator.
-    wire sub = (funct != F_ADD);
+    // One 33-bit adder per word does every job:
+    //   ADD/ADDAT  w + val           FINDLT  w - val (the sign of the
+    //   difference, corrected for overflow, is w < val, signed)
+    //   NBR        a + w[neighbour k]  (step 0: 0 + w[neighbour 0])
+    //   MULS       a + (c_k ? w : 0)   (step 0: 0 + ...); a = sum >>> 1
+    // MULS takes c's bits lowest first; after 16 halvings a holds exactly
+    // floor(w * c / 2^16) - each step's floor composes into the total's.
+    wire sub = !(funct == F_ADD || funct == F_ADDAT);
     wire [31:0] opnd = sub ? ~val : val;
+    wire        c_k  = val[step];
     wire [WORDS-1:0] eq, lt;
-    wire [31:0] nxt [0:WORDS-1];   // w + val (ADD's new value)
+    wire [32:0] sum33 [0:WORDS-1];
     genvar gi;
     generate
         for (gi = 0; gi < WORDS; gi = gi + 1) begin: g_cmp
-            wire [31:0] r = w[gi] + opnd + {31'd0, sub};
-            assign nxt[gi] = r;
+            localparam X = gi % 8, Y = gi / 8;
+            localparam N0 = 8 * Y + (X + 7) % 8, N1 = 8 * Y + (X + 1) % 8,
+                       N2 = 8 * ((Y + 7) % 8) + X, N3 = 8 * ((Y + 1) % 8) + X;
+            wire [31:0] nb = (step[1:0] == 2'd0) ? w[N0] : (step[1:0] == 2'd1) ? w[N1] :
+                             (step[1:0] == 2'd2) ? w[N2] : w[N3];
+            wire [31:0] xa = !is_seq ? w[gi] : (step == 4'd0) ? 32'd0 : a[gi];
+            wire [31:0] yb = !is_seq ? opnd  : is_nbr ? nb : (c_k ? w[gi] : 32'd0);
+            wire        ci = !is_seq && sub;
+            wire [32:0] r  = {xa[31], xa} + {yb[31], yb} + {32'd0, ci};
+            assign sum33[gi] = r;
             assign eq[gi] = (w[gi] == val);
             // overflow of w - val: the operands' signs differ and the result's differs from w's
             assign lt[gi] = r[31] ^ ((w[gi][31] ^ val[31]) & (r[31] ^ w[gi][31]));
@@ -99,8 +147,9 @@ module cim (
     endgenerate
     wire [31:0] total = (p2[0] + p2[1]) + (p2[2] + p2[3]);
 
-    // in the terminal cycle (S_L3) the result is already in p2: no stall
-    assign stall = (st == S_IDLE) ? sum_go : (st != S_L3);
+    // in the terminal cycle (S_L3 / the last step) the result is ready: no stall
+    assign stall = ((st == S_IDLE) ? sum_go : (st != S_L3)) ||
+                   (sq_busy ? !sq_last : sq_go);
 
     always @(posedge clk or posedge reset) begin
         if (reset) st <= S_IDLE;
@@ -139,20 +188,34 @@ module cim (
 
     // ---- the words themselves ----
     wire [5:0] wi = idx[5:0];
-    assign bad = active && (funct == F_PUT || funct == F_GET) && (idx >= WORDS);
+    assign bad = active && (((funct == F_PUT || funct == F_GET || funct == F_ADDAT) && (idx >= WORDS)) ||
+                            ((funct == F_MULS) && (val[31:16] != 16'd0)));
 
-    // one clock gate per word: PUT wakes only the word it writes
+    // the accumulators: written on every NBR/MULS step but the last
+    wire en_a = run && is_seq && (sq_go || (sq_busy && !sq_last));
+    wire gclk_a;
+    clock_gate cg_a (.clk(clk), .en(en_a), .gclk(gclk_a));
+
+    // one clock gate per word: PUT/ADDAT wake only the word they write
     generate
         for (gi = 0; gi < WORDS; gi = gi + 1) begin: g_word
-            reg  [31:0] q;
-            wire en = commit && (funct == F_ADD || (funct == F_PUT && wi == gi));
+            reg  [31:0] q, acc;
+            wire en = commit && (funct == F_ADD || funct == F_NBR || funct == F_MULS ||
+                                 ((funct == F_PUT || funct == F_ADDAT) && wi == gi));
             wire gck;
             clock_gate cg (.clk(clk), .en(en), .gclk(gck));
             always @(posedge gck or posedge reset) begin
                 if (reset)   q <= 32'd0;
-                else if (en) q <= (funct == F_ADD) ? nxt[gi] : val;
+                else if (en) q <= (funct == F_PUT)  ? val :
+                                  (funct == F_MULS) ? sum33[gi][32:1] :
+                                                      sum33[gi][31:0];   // ADD, ADDAT, NBR
+            end
+            always @(posedge gclk_a or posedge reset) begin
+                if (reset)     acc <= 32'd0;
+                else if (en_a) acc <= is_muls ? sum33[gi][32:1] : sum33[gi][31:0];
             end
             assign w[gi] = q;
+            assign a[gi] = acc;
         end
     endgenerate
 

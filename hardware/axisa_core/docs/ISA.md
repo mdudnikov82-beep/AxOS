@@ -1,4 +1,4 @@
-# AxISA v2.4 — Instruction Set Architecture Specification
+# AxISA v2.5 — Instruction Set Architecture Specification
 
 A from-scratch 32-bit ISA (not RISC-V, not derived from it) built
 around quantum chromodynamics (QCD). This document is the single
@@ -150,7 +150,7 @@ bit range across classes, to keep decode simple).
 | `11001`          | REUNIT   | lattice QCD: pull a matrix back onto SU(3), in place, microcoded (v2.3) |
 | `11010`          | SWEEP    | lattice QCD: average plaquette of a whole periodic L×L lattice (v2.3) |
 | `11011`          | HOP      | nearest-neighbour links: `SEND`/`RECV` a word, `SENDL`/`RECVL` an 18-word link (v2.3) |
-| `11100`          | CIM      | compute-in-memory: 64 words that add, compare and sum themselves (v2.4) |
+| `11100`          | CIM      | compute-in-memory: 64 words that add, compare and sum themselves (v2.4); an 8×8 lattice that solves a particle's equation (v2.5) |
 | others           | —        | reserved for v0.2+                        |
 
 ### ALUR — `opcode[31:27] bank[26:25] funct[24:21] rd[20:18] rs1[17:15] rs2[14:12] (unused[11:0])`
@@ -1333,7 +1333,7 @@ are the guard instead.
 
 ## CIM — compute in memory (v2.4)
 
-`CIM` — `opcode[31:27] funct[26:24] nd[23:21] ns[20:18] nt[17:15] (unused[14:0])`,
+`CIM` — `opcode[31:27] funct[26:24] nd[23:21] ns[20:18] nt[17:15] ext[14] (unused[13:0])`,
 all operands `N` registers.
 
 A von Neumann machine keeps memory and computing apart and moves every
@@ -1390,6 +1390,95 @@ latch + AND model runs in every test; the fuzz test checks that word 5
 and the flags get exactly one clock edge per operation that writes them.
 The cycle-for-cycle comparison with ordinary code on the same core is in
 `hardware/bench/README.md` ("Von Neumann vs compute-in-memory").
+
+### v2.5 — the lattice in memory: a particle's propagator and its mass
+
+The most expensive part of real lattice QCD is not the gluon field but
+solving the quarks' equation on it: inverting the lattice Dirac operator,
+again and again. v2.5 lets the CIM block do the simplest relative of that
+job by itself — the equation of a free particle of mass `m`,
+
+```
+(−Δ + m²) φ = b · δ(site 0)        Δφ(s) = Σ φ(neighbours of s) − 4 φ(s)
+```
+
+whose solution `φ` is the particle's **propagator**: how strongly a
+particle created at site 0 is felt at every other site. The 64 words are
+a periodic **8×8 lattice**, word `i = 8y + x` (a torus: `x = 7` and
+`x = 0` are neighbours, so are `y = 7` and `y = 0`). Numbers are
+**Q16.16 fixed point** (16 integer bits, 16 fraction bits, two's
+complement): ADD/ADDAT and FINDLT work on them unchanged, so only a
+neighbour sum and a multiply were missing.
+
+Three operations, selected by `ext = instr[14] = 1` (every v2.4 program
+has `ext = 0` and runs unchanged); `funct4 = {ext, funct}`:
+
+| `ext funct` | Assembler | Effect | Cycles |
+|---|---|---|---|
+| `1 000` | `CIM.NBR` | `w[x,y] = w[x−1,y] + w[x+1,y] + w[x,y−1] + w[x,y+1]` (mod 8, mod 2³²), all 64 words from the old values | 4 |
+| `1 001` | `CIM.MULS nt` | `w[i] = floor(w[i] · c / 2¹⁶)`, `c = nt[15:0]` (Q0.16, `0 ≤ c < 1`), all 64 words | 16 |
+| `1 010` | `CIM.ADDAT ns, nt` | `w[ns] += nt` (mod 2³²), one word | 1 |
+| `1 011`–`1 111` | — | reserved: `ILLEGAL` | — |
+
+- `CIM.MULS` with `nt[31:16] ≠ 0` (`c ≥ 1`) and `CIM.ADDAT` with
+  `ns ≥ 64` are `ILLEGAL`: nothing changes, and the core does not stall.
+  `CIM.MULS N0` (c = 0) clears all 64 words.
+- **Exact arithmetic.** `MULS` takes `c`'s bits lowest first through each
+  word's own adder: `a = (a + (c_k ? w : 0)) >>> 1` sixteen times (33-bit
+  sum). Each step's floor composes into the total's, so the result is
+  exactly `floor(w·c / 2¹⁶)` — rounded toward −∞, for any `w`. `NBR`
+  adds the four neighbours in four steps (left, right, down, up).
+- Both run in a per-word accumulator (64 × 32 flip-flops, clock-gated
+  like the words) while the core stalls; the words change once, on the
+  last cycle, which is the commit. External IRQs are deferred as for
+  every CIM instruction. `nt` is read every cycle of a `MULS`; it cannot
+  change, because no register is written while CIM stalls.
+
+**Jacobi iteration.** `φ ← c·(b·δ₀ + Σ neighbours φ)` with
+`c = 1/(4 + m²)` converges to the solution (the error shrinks by
+`4/(4 + m²)` per step). One step is three instructions, 21 cycles for
+all 64 sites:
+
+```
+loop:  CIM.NBR                 # φ ← Σ neighbours
+       CIM.ADDAT N0, N2        # + b at site 0     (N2 = b, Q16.16)
+       CIM.MULS N1             # · 1/(4 + m²)      (N1 = c, Q0.16)
+       ADDI N5, N5, 1
+       BNE N5, N3, loop
+```
+
+**The mass, measured.** Lattice QCD gets a hadron's mass from how fast
+its correlator falls off. Summed over a row (zero momentum),
+`C(t) = Σₓ φ(x, t)` obeys `C(t−1) + C(t+1) = (2 + m²) C(t)` for `t ≠ 0`
+(the x-part of the Laplacian sums to zero around a periodic row), so the
+**effective mass** `acosh((C(t−1) + C(t+1)) / 2C(t))` must equal the
+particle's energy at rest, `E = acosh(1 + m²/2)`, at every distance:
+
+| `m²` | iterations | `φ(0)` (exact) | effective mass, `t = 1…4` | `E` |
+|---|---|---|---|---|
+| 1/4 | 400 | 385.4734 (385.4736) | 0.49500, 0.49500, 0.49500, 0.49500 | 0.49500 |
+| 1 | 150 | 254.1670 (254.1671) | 0.96246, 0.96246, 0.96246, 0.96247 | 0.96246 |
+
+(`b = 1000`. `c` is `1/(4 + m²)` rounded to 16 bits, so the block solves
+the equation for `m² = 65536/c − 4` — 0.250065 and 1.000076 — and is
+compared with that; φ agrees with the exact float64 solution, a Fourier
+sum, to 5·10⁻⁷ of `φ(0)`.)
+
+**Tested.** `sw/cim_prop_test.axasm` and `tb/tb_cim_prop.v` (generated by
+`tools/gen_cim_prop.py`, which also does the physics above) run both
+masses on the core and check all 128 stored values **bit for bit**
+against the Q16.16 model, the stall cycles (3 per `NBR`, 15 per `MULS`),
+an IRQ in the first and last cycle of `NBR` and in cycles 0, 7 and 15 of
+`MULS` (taken at the first ordinary instruction after the CIM group),
+and three `ILLEGAL` encodings that change nothing. `tb/tb_cim_fuzz.v`
+mixes `NBR`/`MULS`/`ADDAT` into its 20,000 random operations (signed
+values, `c = 0`, `1`, `0xFFFF`, illegal `c`), checks every op's stall
+cycles and that the accumulators get exactly one clock edge per working
+step. Mutation testing: 9 of 9 killed (wrap-around in x and in y, MULS's
+bit order, its arithmetic shift, its step count, NBR's first step,
+ADDAT's word gate, an illegal MULS starting, the `ext` bit). Against
+ordinary code on the same core: 88× fewer cycles per sweep
+(`hardware/bench/README.md`, "A lattice propagator").
 
 ## Memory tagging (v2.1 step 1, MTE-style)
 

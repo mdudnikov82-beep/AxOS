@@ -268,7 +268,8 @@ module cpu_core #(
     wire [2:0]  hop_reg;
     wire        hop_stall; // v2.3 step 4 (see the HOP section)
     wire        is_cim;    // v2.4 compute-in-memory block (see the CIM section)
-    wire [2:0]  cim_funct, cim_ns, cim_nt;
+    wire [3:0]  cim_funct;
+    wire [2:0]  cim_ns, cim_nt;
     wire        cim_stall, cim_bad;
     wire [31:0] cim_result;
     wire [1:0]  sw_l1;

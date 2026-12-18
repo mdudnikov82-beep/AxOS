@@ -137,6 +137,32 @@ What this does not say yet:
   CIM wins when data stays in the block and is worked on many times -
   not for a single pass over data that lives somewhere else.
 
+## A lattice propagator: von Neumann vs CIM (AxISA v2.5, 2026-12-18)
+
+The physics job of v2.5 (`docs/ISA.md`, "the lattice in memory"): one
+Jacobi sweep of `(−Δ + m²) φ = b δ₀` on the periodic 8×8 lattice
+(`m² = 1/4`, Q16.16), ten times. Every advantage to the classic side:
+fully unrolled straight-line code (16,000 instructions), the wrapped
+neighbour addresses worked out ahead of time, and the multiply by the
+constant `c` unrolled into its set bits (ADD + SRAI each), with the same
+floor arithmetic. Both results equal the Q16.16 model bit for bit
+(`gen_bench_prop.py`, `cim/tb_prop_bench.v`).
+
+| job | von Neumann | CIM | |
+|---|---|---|---|
+| one sweep, 64 sites | 1,857 cycles (per site: 4 LOAD + 3 ADD + 17 for the multiply + STORE) | 21 (`CIM.NBR` 4 + `CIM.ADDAT` 1 + `CIM.MULS` 16) | **88×** |
+
+The classic code also needs its 16,000 instructions in memory (a loop
+would be smaller and slower); the CIM version is three instructions.
+Area, clock rate and energy for v2.5 come from the next sky130 run.
+
+Run (from `hardware/bench`):
+
+```
+python gen_bench_prop.py
+iverilog -o cim/prop.vvp ../axisa_core/rtl/{alu,regbank,instr_mem,data_mem,control_unit,fp_addsub,fp_addsub2,fp_mul,fp_mul2,reunit_rom,fp_sqrt,fp_div,lfsr,cim,clock_gate,cpu_core,mmu}.v cim/tb_prop_bench.v && vvp cim/prop.vvp
+```
+
 ## Caveats on cycles and time
 
 - Cycles are not time. The RV32I cores do a whole multiply or add in one

@@ -240,6 +240,13 @@ FAST_TESTS = [
     T("cim_2", "tb/tb_cim.v", "ALL AXISA CIM TESTS PASSED",
       "v2.4: compute-in-memory - all 8 ops on 64 words, ILLEGAL index, IRQ in SUM cycle 2",
       asm=[axasm("cim_test")], plusargs=("+IRQ_PHASE=2",)),
+] + [
+    # v2.5: the CIM block as an 8x8 lattice - Jacobi solve of a particle's
+    # propagator (tools/gen_cim_prop.py), 128 values bit for bit, IRQ in NBR/MULS
+    T(f"cim_prop_{op}_{ph}", "tb/tb_cim_prop.v", "ALL AXISA CIM PROPAGATOR TESTS PASSED",
+      f"v2.5: lattice propagator in CIM, m^2 = 1/4 and 1, IRQ in {op} cycle {ph}",
+      asm=[axasm("cim_prop_test")], plusargs=(f"+IRQ_OP={8 if op == 'nbr' else 9}", f"+IRQ_PHASE={ph}"))
+    for op, ph in (("nbr", 0), ("nbr", 3), ("muls", 0), ("muls", 7), ("muls", 15))
 ]
 # The same core with PREDECODE=0 (registered fetch, decode in the execute
 # cycle - the form FPGA builds use, see fpga/). With PREDECODE=1 the

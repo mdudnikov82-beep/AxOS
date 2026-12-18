@@ -307,10 +307,12 @@ def encode_one(mnemonic, ops, iaddr, labels):
     # v2.4: CIM - compute-in-memory block (docs/ISA.md "CIM"), N operands:
     # CIM.PUT ns, nt / CIM.GET nd, ns / CIM.ADD nt / CIM.FINDEQ nd, nt /
     # CIM.FINDLT nd, nt / CIM.FIRST nd / CIM.SUM nd / CIM.SUMF nd
+    # v2.5 (the 8x8 lattice): CIM.NBR / CIM.MULS nt / CIM.ADDAT ns, nt
     CIM_OPS = {  # funct, operand roles
         'CIM.PUT': (0, ('ns', 'nt')), 'CIM.GET': (1, ('nd', 'ns')), 'CIM.ADD': (2, ('nt',)),
         'CIM.FINDEQ': (3, ('nd', 'nt')), 'CIM.FINDLT': (4, ('nd', 'nt')), 'CIM.FIRST': (5, ('nd',)),
         'CIM.SUM': (6, ('nd',)), 'CIM.SUMF': (7, ('nd',)),
+        'CIM.NBR': (8, ()), 'CIM.MULS': (9, ('nt',)), 'CIM.ADDAT': (10, ('ns', 'nt')),
     }
     if m in CIM_OPS:
         funct, roles = CIM_OPS[m]
