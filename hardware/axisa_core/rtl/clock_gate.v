@@ -30,7 +30,7 @@ module clock_gate (
 `ifdef VERILATOR
     assign gclk = clk;
 `elsif AXISA_SKY130_ICG
-    sky130_fd_sc_hd__dlclkp_1 icg (.CLK(clk), .GATE(en), .GCLK(gclk));
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 icg (.CLK(clk), .GATE(en), .GCLK(gclk));
 `elsif SYNTHESIS
     assign gclk = clk;
 `else

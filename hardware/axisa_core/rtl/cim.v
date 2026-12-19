@@ -58,7 +58,7 @@ module cim (
 
     wire [31:0]     w [0:WORDS-1];  // g_word[i].q
     wire [31:0]     a [0:WORDS-1];  // g_word[i].acc
-    reg [WORDS-1:0] flag;
+    wire [WORDS-1:0] flag;
 
     // ---- the NBR / MULS sequencer ----
     // step 0 is the instruction's first cycle (from idle); the last step
@@ -134,8 +134,8 @@ module cim (
     // ---- SUM / SUMF: 64 -> 16 -> 4 -> 1, a register after each 4:1 level ----
     localparam S_IDLE = 2'd0, S_L2 = 2'd1, S_L3 = 2'd2;
     reg [1:0]  st;
-    reg [31:0] p1 [0:15];
-    reg [31:0] p2 [0:3];
+    wire [31:0] p1 [0:15];
+    wire [31:0] p2 [0:3];
     wire is_sum = active && (funct == F_SUM || funct == F_SUMF);
     wire sum_go = is_sum && (st == S_IDLE) && run;
 
@@ -165,26 +165,34 @@ module cim (
     // level 1 is written on the SUM's first cycle, level 2 on its second
     wire en_p1 = sum_go;
     wire en_p2 = run && (st == S_L2);
-    wire gclk_p1, gclk_p2;
-    clock_gate cg_p1 (.clk(clk), .en(en_p1), .gclk(gclk_p1));
-    clock_gate cg_p2 (.clk(clk), .en(en_p2), .gclk(gclk_p2));
-    integer j, j2;
-    always @(posedge gclk_p1 or posedge reset) begin
-        if (reset) begin
-            for (j = 0; j < 16; j = j + 1) p1[j] <= 32'd0;
-        end else if (en_p1) begin
-            for (j = 0; j < 16; j = j + 1)
-                p1[j] <= (m[4*j] + m[4*j+1]) + (m[4*j+2] + m[4*j+3]);
+    // One gate per 32-bit register, never a shared one: a gate in front of
+    // hundreds of flip-flops sits on a deep clock subtree whose leaves get
+    // the edge ~1-3 ns after the core's - and a word gated on its own
+    // launches into them faster than that (the 2026-12-18 sky130 run: all
+    // 305 hold violations were captures behind such shared gates). Small
+    // gates give every gated register the same shallow subtree as a word.
+    generate
+        for (gi = 0; gi < 16; gi = gi + 1) begin: g_p1
+            wire gck;
+            reg  [31:0] q;
+            (* keep *) clock_gate cg (.clk(clk), .en(en_p1), .gclk(gck));
+            always @(posedge gck or posedge reset) begin
+                if (reset)      q <= 32'd0;
+                else if (en_p1) q <= (m[4*gi] + m[4*gi+1]) + (m[4*gi+2] + m[4*gi+3]);
+            end
+            assign p1[gi] = q;
         end
-    end
-    always @(posedge gclk_p2 or posedge reset) begin
-        if (reset) begin
-            for (j2 = 0; j2 < 4; j2 = j2 + 1) p2[j2] <= 32'd0;
-        end else if (en_p2) begin
-            for (j2 = 0; j2 < 4; j2 = j2 + 1)
-                p2[j2] <= (p1[4*j2] + p1[4*j2+1]) + (p1[4*j2+2] + p1[4*j2+3]);
+        for (gi = 0; gi < 4; gi = gi + 1) begin: g_p2
+            wire gck;
+            reg  [31:0] q;
+            (* keep *) clock_gate cg (.clk(clk), .en(en_p2), .gclk(gck));
+            always @(posedge gck or posedge reset) begin
+                if (reset)      q <= 32'd0;
+                else if (en_p2) q <= (p1[4*gi] + p1[4*gi+1]) + (p1[4*gi+2] + p1[4*gi+3]);
+            end
+            assign p2[gi] = q;
         end
-    end
+    endgenerate
 
     // ---- the words themselves ----
     wire [5:0] wi = idx[5:0];
@@ -193,8 +201,6 @@ module cim (
 
     // the accumulators: written on every NBR/MULS step but the last
     wire en_a = run && is_seq && (sq_go || (sq_busy && !sq_last));
-    wire gclk_a;
-    clock_gate cg_a (.clk(clk), .en(en_a), .gclk(gclk_a));
 
     // one clock gate per word: PUT/ADDAT wake only the word they write
     generate
@@ -202,15 +208,16 @@ module cim (
             reg  [31:0] q, acc;
             wire en = commit && (funct == F_ADD || funct == F_NBR || funct == F_MULS ||
                                  ((funct == F_PUT || funct == F_ADDAT) && wi == gi));
-            wire gck;
-            clock_gate cg (.clk(clk), .en(en), .gclk(gck));
+            wire gck, gck_a;
+            (* keep *) clock_gate cg   (.clk(clk), .en(en),   .gclk(gck));
+            (* keep *) clock_gate cg_a (.clk(clk), .en(en_a), .gclk(gck_a));
             always @(posedge gck or posedge reset) begin
                 if (reset)   q <= 32'd0;
                 else if (en) q <= (funct == F_PUT)  ? val :
                                   (funct == F_MULS) ? sum33[gi][32:1] :
                                                       sum33[gi][31:0];   // ADD, ADDAT, NBR
             end
-            always @(posedge gclk_a or posedge reset) begin
+            always @(posedge gck_a or posedge reset) begin
                 if (reset)     acc <= 32'd0;
                 else if (en_a) acc <= is_muls ? sum33[gi][32:1] : sum33[gi][31:0];
             end
@@ -220,12 +227,18 @@ module cim (
     endgenerate
 
     wire en_f = commit && (funct == F_FINDEQ || funct == F_FINDLT);
-    wire gclk_f;
-    clock_gate cg_f (.clk(clk), .en(en_f), .gclk(gclk_f));
-    always @(posedge gclk_f or posedge reset) begin
-        if (reset)     flag <= {WORDS{1'b0}};
-        else if (en_f) flag <= hits;
-    end
+    generate
+        for (gi = 0; gi < 2; gi = gi + 1) begin: g_flag
+            wire gck;
+            reg  [31:0] q;
+            (* keep *) clock_gate cg (.clk(clk), .en(en_f), .gclk(gck));
+            always @(posedge gck or posedge reset) begin
+                if (reset)     q <= 32'd0;
+                else if (en_f) q <= hits[32*gi +: 32];
+            end
+            assign flag[32*gi +: 32] = q;
+        end
+    endgenerate
 
     assign result = (funct == F_GET)                        ? w[wi] :
                     (funct == F_FINDEQ || funct == F_FINDLT) ? {25'd0, hit_count} :

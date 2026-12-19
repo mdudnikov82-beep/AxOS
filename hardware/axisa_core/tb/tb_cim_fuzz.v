@@ -27,8 +27,8 @@ module tb_cim_fuzz;
     // once per operation that writes them, and never otherwise
     integer edges_w5 = 0, edges_f = 0, want_w5 = 0, want_f = 0, edges_a = 0, want_a = 0;
     always @(posedge dut.g_word[5].gck) if (!reset) edges_w5 = edges_w5 + 1;
-    always @(posedge dut.gclk_f)        if (!reset) edges_f  = edges_f + 1;
-    always @(posedge dut.gclk_a)        if (!reset) edges_a  = edges_a + 1;
+    always @(posedge dut.g_flag[1].gck) if (!reset) edges_f  = edges_f + 1;
+    always @(posedge dut.g_word[5].gck_a) if (!reset) edges_a  = edges_a + 1;
 
     function [31:0] pick;
         input integer r;

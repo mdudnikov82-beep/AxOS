@@ -1379,9 +1379,14 @@ IRQ in each of `SUM`'s three cycles; 8 of 8 mutants killed.
 `tb/tb_cim_fuzz.v` runs the block alone against a behavioral model
 (20,000 random operations, edge values for FINDLT's signed overflow).
 
-Those flip-flops are clock-gated (`rtl/clock_gate.v`, 67 gates: one per
-word, the flags, each tree level): a PUT clocks one word, ADD all 64,
-FINDEQ/FINDLT the flags, SUM the tree - otherwise they see no clock edge.
+Those flip-flops are clock-gated (`rtl/clock_gate.v`; since v2.5 150
+gates, one per 32-bit register: each word, each accumulator, the two
+halves of the flags, each tree register): a PUT clocks one word, ADD all
+64, FINDEQ/FINDLT the flags, SUM the tree - otherwise they see no clock
+edge. No gate drives more than 32 flip-flops: on the 2026-12-18 sky130
+run a single gate in front of a whole tree level put those flip-flops on
+a deep clock subtree that got the edge ~1-3 ns after the words, and all
+305 hold violations were captures behind such shared gates.
 On sky130 (2026-11-25) the ungated block had raised the core's power
 from 13.6 to 16.1 mW, almost all of it clock power. On sky130 the gate is
 the library's ICG cell (`AXISA_SKY130_ICG` in the asic/ and tinytapeout/
