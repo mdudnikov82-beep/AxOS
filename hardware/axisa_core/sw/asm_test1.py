@@ -260,6 +260,17 @@ def cim(funct, nd, ns, nt):
     return (OP_CIM << 27) | ((funct & 7) << 24) | (nd << 21) | (ns << 18) | (nt << 15) | ((funct >> 3) << 14)
 
 
+# v2.6: LAT - quarks on the lattice (rtl/lat.v). funct 0 DSLASH 1 AXPY 2 DOT
+# 3 DIV; a b c d = N registers; L = 1..4; f1 = D^dag / minus, f2 = XPAY / slice
+OP_LAT = 0b11101
+
+
+def lat(funct, a, b, c, d=0, l=1, f1=0, f2=0):
+    assert 0 <= funct <= 3 and 1 <= l <= 4
+    return ((OP_LAT << 27) | (funct << 24) | (a << 21) | (b << 18) | (c << 15) | (d << 12) |
+            ((l - 1) << 10) | (f1 << 9) | (f2 << 8))
+
+
 def write_hex(program, out_path):
     with open(out_path, "w") as f:
         for word in program:

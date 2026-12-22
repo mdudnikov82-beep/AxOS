@@ -8,7 +8,8 @@
 # Usage:
 #   python run_sim.py            all fast tests (everything except the mesh)
 #   python run_sim.py --mesh     ONLY a generated 1023-core 8x8x16 mesh (several minutes)
-#   python run_sim.py --all      fast tests, then the mesh
+#   python run_sim.py --long     ONLY the long physics runs (SU(3) CG, about 5 minutes)
+#   python run_sim.py --all      fast tests, the long ones, then the mesh
 #   python run_sim.py qmeasure   only tests whose name contains "qmeasure"
 #
 # Finds iverilog/vvp on PATH, falling back to C:\iverilog\bin (the local
@@ -26,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = [
     "rtl/alu.v", "rtl/regbank.v", "rtl/instr_mem.v", "rtl/data_mem.v",
     "rtl/control_unit.v", "rtl/fp_addsub.v", "rtl/fp_addsub2.v", "rtl/fp_mul.v", "rtl/fp_mul2.v", "rtl/reunit_rom.v", "rtl/fp_sqrt.v",
-    "rtl/fp_div.v", "rtl/lfsr.v", "rtl/cim.v", "rtl/clock_gate.v", "rtl/cpu_core.v", "rtl/mmu.v",
+    "rtl/fp_div.v", "rtl/lfsr.v", "rtl/cim.v", "rtl/clock_gate.v", "rtl/lat.v", "rtl/cpu_core.v", "rtl/mmu.v",
 ]
 NOC = ["rtl/shared_mem_backing.v", "rtl/router.v",
        "rtl/noc_core_adapter.v", "rtl/noc_mem_adapter.v"]
@@ -248,6 +249,36 @@ FAST_TESTS = [
       asm=[axasm("cim_prop_test")], plusargs=(f"+IRQ_OP={8 if op == 'nbr' else 9}", f"+IRQ_PHASE={ph}"))
     for op, ph in (("nbr", 0), ("nbr", 4), ("nbr", 8), ("muls", 0), ("muls", 7), ("muls", 15))
 ]
+# v2.6 LAT - quarks on the lattice (tools/gen_lat_unit.py, gen_lat_test.py,
+# gen_lat_cg.py): staggered fermions with SU(N) links, N = 2, 3 (QCD) and 4
+LAT_UNIT_SRC = ["rtl/lat.v", "rtl/fp_mul2.v", "rtl/fp_addsub2.v", "rtl/fp_div.v"]
+FAST_TESTS += [
+    T(f"lat_unit_N{n}", "tb/tb_lat_unit.v", "ALL AXISA LAT UNIT TESTS PASSED",
+      f"v2.6: rtl/lat.v alone, SU({n}) - 63 DSLASH/AXPY/DOT/DIV ops + ILLEGAL checks, every word and cycle",
+      asm=[["tools/gen_lat_unit.py"]], src=LAT_UNIT_SRC, defines=(f"LAT_NC={n}",))
+    for n in (2, 3, 4)
+] + [
+    T(f"lat_N{n}", "tb/tb_lat.v", "ALL AXISA LAT TESTS PASSED",
+      f"v2.6: every LAT op through the core, SU({n}) - bit-exact memory, cycles, 3 ILLEGAL + 1 PRIV trap",
+      asm=[["tools/gen_lat_test.py"], axasm("lat_test")], defines=(f"LAT_NC={n}",))
+    for n in (2, 3, 4)
+] + [
+    T(f"trap_irq_lat_{ph}", "tb/tb_trap_irq_lat.v", "ALL AXISA TRAP-IRQ-LAT TESTS PASSED",
+      f"IRQ on LAT.DSLASH's {where} deferred until the field is written, EPC=0x2C",
+      asm=[["tools/gen_lat_test.py"], axasm("trap_irq_lat")], plusargs=(f"+IRQ_PHASE={ph}",))
+    for ph, where in ((0, "decode cycle"), (1, "middle row"), (2, "terminal cycle"))
+] + [
+    T(f"lat_cg_N{n}", "tb/tb_lat_cg.v", "ALL AXISA LAT CG TESTS PASSED",
+      f"v2.6: quark propagator by CG + pion correlator, SU({n}) {l}x{l} - U, gauge-transformed U, free; every word",
+      asm=[["tools/gen_lat_cg.py"], axasm(f"lat_cg_N{n}")], defines=(f"LAT_NC={n}", f'INSTR_HEX="sw/lat_cg_N{n}.hex"'))
+    for n, l in ((2, 4), (4, 2))
+]
+# SU(3) on 4x4 - QCD itself - is ~1.1M cycles (about 5 minutes): python run_sim.py --long
+LONG_TESTS = [
+    T("lat_cg_N3", "tb/tb_lat_cg.v", "ALL AXISA LAT CG TESTS PASSED",
+      "v2.6: quark propagator by CG + pion correlator, SU(3) 4x4 - U, gauge-transformed U, free; SWEEP <P>",
+      asm=[["tools/gen_lat_cg.py"], axasm("lat_cg_N3")], defines=("LAT_NC=3", 'INSTR_HEX="sw/lat_cg_N3.hex"')),
+]
 # The same core with PREDECODE=0 (registered fetch, decode in the execute
 # cycle - the form FPGA builds use, see fpga/). With PREDECODE=1 the
 # default, nothing else would run that form. Picked to cover branches,
@@ -330,13 +361,16 @@ def main():
     args = sys.argv[1:]
     if "--mesh" in args:
         tests = MESH_TESTS
+    elif "--long" in args:
+        tests = LONG_TESTS
     elif "--all" in args:
-        tests = FAST_TESTS + MESH_TESTS
+        tests = FAST_TESTS + LONG_TESTS + MESH_TESTS
     else:
         tests = FAST_TESTS
     filters = [a for a in args if not a.startswith("--")]
     if filters:
         tests = [t for t in tests if any(f in t["name"] for f in filters)]
+        tests += [t for t in LONG_TESTS if t["name"] in filters and t not in tests]   # named exactly
         if not tests:
             sys.exit(f"ERROR: no test matches {filters}")
 

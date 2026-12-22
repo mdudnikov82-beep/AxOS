@@ -23,7 +23,7 @@ from asm_test1 import (
     BEQ, BNE, BLT, BGE, BLTU, BGEU,
     SEL_EPC, SEL_CAUSE, SEL_SMODE, SEL_SIE,
     alur, alui, branch, halt, gluon, baryon, meson, load, store, jal,
-    rft, syscall, mvsr, ptb, qhad, qcnot, qmeasure, string, su3mul, mtag, jalr, regge, plaq, metro, linkmul, reunit, sweep, hop, cim,
+    rft, syscall, mvsr, ptb, qhad, qcnot, qmeasure, string, su3mul, mtag, jalr, regge, plaq, metro, linkmul, reunit, sweep, hop, cim, lat,
     GLUON_FUNCT, GLUON_COLORS,
     write_hex,
 )
@@ -324,6 +324,34 @@ def encode_one(mnemonic, ops, iaddr, labels):
             require_bank(bk, r, N, m, role)
             f[role] = r
         return cim(funct, f['nd'], f['ns'], f['nt'])
+
+    # v2.6: LAT - quarks on the lattice (docs/ISA.md "LAT"), N operands + L:
+    # LAT.DSLASH a, b, c, d, L   [a] = D [b], links [c], mass N[d]  (DSLASHD: D^dag)
+    # LAT.AXPY a, b, c, L        [a] += N[b] [c]   (AXMY: -=)
+    # LAT.XPAY a, b, c, L        [a] = [c] + N[b] [a]   (XMAY: -)
+    # LAT.DOT a, b, c, L         N[a] = Re <[b], [c]>   (DOTT: one time slice)
+    # LAT.DIV a, b, c            N[a] = N[b] / N[c]
+    LAT_OPS = {  # funct, f1, f2, register operands, takes L
+        'LAT.DSLASH': (0, 0, 0, 4, True), 'LAT.DSLASHD': (0, 1, 0, 4, True),
+        'LAT.AXPY': (1, 0, 0, 3, True), 'LAT.AXMY': (1, 1, 0, 3, True),
+        'LAT.XPAY': (1, 0, 1, 3, True), 'LAT.XMAY': (1, 1, 1, 3, True),
+        'LAT.DOT': (2, 0, 0, 3, True), 'LAT.DOTT': (2, 0, 1, 3, True),
+        'LAT.DIV': (3, 0, 0, 3, False),
+    }
+    if m in LAT_OPS:
+        funct, f1, f2, nreg, has_l = LAT_OPS[m]
+        if len(ops) != nreg + has_l:
+            raise AsmError(f"{m}: expected {nreg} N registers" + (" and L" if has_l else ""))
+        regs = []
+        for k, tok in enumerate(ops[:nreg]):
+            bk, r = parse_reg(tok)
+            require_bank(bk, r, N, m, "abcd"[k])
+            regs.append(r)
+        regs += [0] * (4 - nreg)
+        l = parse_imm(ops[nreg]) if has_l else 1
+        if not 1 <= l <= 4:
+            raise AsmError(f"{m}: L must be 1..4")
+        return lat(funct, *regs, l=l, f1=f1, f2=f2)
 
     # v2.3 step 4: HOP - nearest-neighbour links. HOP SEND +X, N1 / HOP RECV N2, -X
     # (one word, register <-> link); HOP SENDL +Y, N1 / HOP RECVL -Y, N3 (an

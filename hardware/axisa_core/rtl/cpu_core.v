@@ -37,6 +37,9 @@ module cpu_core #(
     // an out-of-range array index (Icarus returns X for that, which
     // would silently poison whatever register the LOAD targets).
     parameter DATA_MEM_WORDS  = 2048,
+    // v2.6: the number of colors of rtl/lat.v (LAT - quarks on the lattice).
+    // 3 is QCD; 2 and 4 are tested too (run_sim.py).
+    parameter LAT_NC = 3,
     // Shared-bus master port (see rtl/router.v/noc_core_adapter.v,
     // ported byte-for-byte from rv32i_core - the NoC only ever speaks
     // this generic bus_req/addr/write_data/mem_write/mem_size/
@@ -272,6 +275,13 @@ module cpu_core #(
     wire [2:0]  cim_ns, cim_nt;
     wire        cim_stall, cim_bad;
     wire [31:0] cim_result;
+    wire        is_lat;    // v2.6 LAT, quarks on the lattice (see the LAT section)
+    wire [2:0]  lat_funct, lat_a, lat_b, lat_c, lat_d;
+    wire [1:0]  lat_l1;
+    wire        lat_f1, lat_f2;
+    wire        lat_stall, lat_bad, lat_busy, lat_need_mass, lat_we, lat_div_req;
+    wire [31:0] lat_mem_addr, lat_wdata, lat_mul_a, lat_mul_b, lat_add_a, lat_add_b, lat_div_a, lat_div_b, lat_result;
+    wire        lat_add_sub;
     wire [1:0]  sw_l1;
     wire [2:0]  ru_ns;
     wire        rx_active, rx_stall; // v2.3 step 2 rx-sequencer (see the REUNIT section)
@@ -320,7 +330,9 @@ module cpu_core #(
         .is_mtag(is_mtag), .mtag_funct(mtag_funct), .mtag_ns(mtag_ns),
         .is_plaq(is_plaq), .is_reunit(is_reunit), .ru_ns(ru_ns), .is_sweep(is_sweep), .sw_l1(sw_l1),
         .is_hop(is_hop), .hop_funct(hop_funct), .hop_dir(hop_dir), .hop_reg(hop_reg),
-        .is_cim(is_cim), .cim_funct(cim_funct), .cim_ns(cim_ns), .cim_nt(cim_nt), .is_linkmul(is_linkmul), .lm_daga(lm_daga), .lm_dagb(lm_dagb),
+        .is_cim(is_cim), .cim_funct(cim_funct), .cim_ns(cim_ns), .cim_nt(cim_nt),
+        .is_lat(is_lat), .lat_funct(lat_funct), .lat_a(lat_a), .lat_b(lat_b), .lat_c(lat_c), .lat_d(lat_d),
+        .lat_l1(lat_l1), .lat_f1(lat_f1), .lat_f2(lat_f2), .is_linkmul(is_linkmul), .lm_daga(lm_daga), .lm_dagb(lm_dagb),
         .lm_na(lm_na), .lm_nb(lm_nb), .lm_nc(lm_nc), .is_metro(is_metro), .metro_weight(metro_weight),
         .metro_na(metro_na), .metro_nb(metro_nb), .metro_nbeta(metro_nbeta),
         .is_su3mul(is_su3mul), .su3_ns(su3_ns), .su3_dst(su3_dst), .su3_src(su3_src),
@@ -391,8 +403,10 @@ module cpu_core #(
         if (su3_active && !rd_n_late) begin n_addr_a = su3_ns; n_addr_b = su3_ns; end
         // METRO: P_old / P_new on the decode cycle, beta on the next
         if (is_metro && mx_state_r == MX_SUB) n_addr_a = metro_nbeta;
-        // LINKMUL's C has a port of its own
-        n_addr_c = lm_nc;
+        // LAT DSLASH: the mass N[d] on the cycle after decode
+        if (is_lat && lat_need_mass) n_addr_a = lat_d;
+        // LINKMUL's C has a port of its own (LAT's c too)
+        n_addr_c = is_lat ? lat_c : lm_nc;
     end
 
     // ==================== Register banks ====================
@@ -419,7 +433,7 @@ module cpu_core #(
     // 533 intermediate writes nobody can observe (the core is stalled and
     // the last one is right) - a mutation test confirmed that, so this
     // gate saves register-file switching rather than fixing a result.
-    wire gated_reg_write = reg_write && !mem_stall && !squash_r && !data_illegal && !str_stall && !rg_stall && !su3_stall && !mx_stall && !hop_stall && !cim_stall && !any_trap;
+    wire gated_reg_write = reg_write && !mem_stall && !squash_r && !data_illegal && !str_stall && !rg_stall && !su3_stall && !mx_stall && !hop_stall && !cim_stall && !lat_stall && !any_trap;
     wire r_write_en = gated_reg_write && (write_bank == BANK_R);
     wire g_write_en = gated_reg_write && (write_bank == BANK_G);
     wire b_write_en = gated_reg_write && (write_bank == BANK_B);
@@ -638,7 +652,7 @@ module cpu_core #(
 
     assign data_illegal = (is_baryon && baryon_funct == 3'b011 && !baryon_qn_ok) ||
                           (is_meson  && meson_funct  == 2'b10  && !meson_qn_ok) ||
-                          su3_bad || mtag_bad || rx_bad || hl_bad || cim_bad;
+                          su3_bad || mtag_bad || rx_bad || hl_bad || cim_bad || lat_bad;
 
     // ==================== STRING (v2.0 step 4: asymptotic freedom) ====================
     // d = |qa - qb|, the two quarks' positions as signed integers (33-bit
@@ -791,9 +805,10 @@ module cpu_core #(
     // add/mul pair, isolated from ALUR/etc." true across the whole
     // family instead of instantiating a second, redundant pair.
     // SU3MUL's su-sequencer shares the same pair (mutually exclusive too).
-    wire [31:0] fpaddsub_in_a = rx_active ? rx_x : mx_active ? mx_add_a : rg_active ? rg_add_a : su3_active ? su_add_a : qm_active ? qm_add_a : q_add_a;
-    wire [31:0] fpaddsub_in_b = rx_active ? rx_y : mx_active ? mx_add_b : rg_active ? rg_add_b : su3_active ? su_add_b : qm_active ? qm_add_b : q_add_b;
-    wire        fpaddsub_in_sub = rx_active ? (rx_op == RX_OP_SUB) : mx_active ? mx_add_sub : rg_active ? rg_add_sub : su3_active ? su_add_sub : qm_active ? qm_add_sub : q_add_sub;
+    // v2.6: LAT (rtl/lat.v) drives the pair while it runs - mutually exclusive too.
+    wire [31:0] fpaddsub_in_a = lat_busy ? lat_add_a : rx_active ? rx_x : mx_active ? mx_add_a : rg_active ? rg_add_a : su3_active ? su_add_a : qm_active ? qm_add_a : q_add_a;
+    wire [31:0] fpaddsub_in_b = lat_busy ? lat_add_b : rx_active ? rx_y : mx_active ? mx_add_b : rg_active ? rg_add_b : su3_active ? su_add_b : qm_active ? qm_add_b : q_add_b;
+    wire        fpaddsub_in_sub = lat_busy ? lat_add_sub : rx_active ? (rx_op == RX_OP_SUB) : mx_active ? mx_add_sub : rg_active ? rg_add_sub : su3_active ? su_add_sub : qm_active ? qm_add_sub : q_add_sub;
 
     // v2.2: two pipeline stages (fp_addsub2.v) - the result for this
     // cycle's inputs appears next cycle; see fa_wait at the end of the file.
@@ -806,8 +821,8 @@ module cpu_core #(
     // used INDEPENDENTLY (squaring components, then later scaling a
     // survivor component by qm_scale) - see the qm_mul_a/qm_mul_b mux
     // in the QMEASURE section below.
-    wire [31:0] fpmul_in_a = rx_active ? rx_x : mx_active ? mx_mul_a : rg_active ? rg_mul_a : su3_active ? su_mul_a : qm_active ? qm_mul_a : q_s_r;
-    wire [31:0] fpmul_in_b = rx_active ? rx_y : mx_active ? mx_mul_b : rg_active ? rg_mul_b : su3_active ? su_mul_b : qm_active ? qm_mul_b : Q_INV_SQRT2;
+    wire [31:0] fpmul_in_a = lat_busy ? lat_mul_a : rx_active ? rx_x : mx_active ? mx_mul_a : rg_active ? rg_mul_a : su3_active ? su_mul_a : qm_active ? qm_mul_a : q_s_r;
+    wire [31:0] fpmul_in_b = lat_busy ? lat_mul_b : rx_active ? rx_y : mx_active ? mx_mul_b : rg_active ? rg_mul_b : su3_active ? su_mul_b : qm_active ? qm_mul_b : Q_INV_SQRT2;
 
     // v2.2: two pipeline stages (fp_mul2.v), like the adder - see fa_wait.
     wire [31:0] q_mul_result;
@@ -1361,10 +1376,10 @@ module cpu_core #(
         .busy(fp_sqrt_busy), .done(fp_sqrt_done), .result(fp_sqrt_result)
     );
 
-    wire fp_div_start = ((qm_state_r == QM_DIV) || rx_div_req) && !fp_div_busy;
+    wire fp_div_start = ((qm_state_r == QM_DIV) || rx_div_req || lat_div_req) && !fp_div_busy;
     wire [31:0] fp_div_result;
     fp_div qm_fpdiv (
-        .clk(clk), .reset(reset), .start(fp_div_start), .a(rx_active ? rx_x : Q_ONE), .b(rx_active ? rx_y : qm_sqrtval),
+        .clk(clk), .reset(reset), .start(fp_div_start), .a(lat_busy ? lat_div_a : rx_active ? rx_x : Q_ONE), .b(lat_busy ? lat_div_b : rx_active ? rx_y : qm_sqrtval),
         .busy(fp_div_busy), .done(fp_div_done), .result(fp_div_result)
     );
 
@@ -1510,7 +1525,7 @@ module cpu_core #(
     // never touch memory, so mem_stall's own components are provably
     // always 0 whenever q_stall/qm_stall is 1) - see the "QHAD / QCNOT"
     // and "QMEASURE" sections above for q_stall/qm_stall's definitions.
-    wire cpu_stall = mem_stall || q_stall || qm_stall || str_stall || su3_stall || rg_stall || mx_stall || rx_stall || hop_stall || cim_stall || fa_wait;
+    wire cpu_stall = mem_stall || q_stall || qm_stall || str_stall || su3_stall || rg_stall || mx_stall || rx_stall || hop_stall || cim_stall || lat_stall || fa_wait;
 
     // Walker's own PTE fetch takes priority (its read must land on
     // data_mem's shared port); otherwise a translated user-mode access
@@ -1519,7 +1534,8 @@ module cpu_core #(
     // elsewhere and whose private-array read here is simply discarded
     // below) passes the raw address through unchanged - identical to
     // rv32i_core/rtl/cpu_core.v's own dmem_addr muxing.
-    wire [31:0] dmem_addr_final = hl_mem         ? hl_addr :       // HOP SENDL read / RECVL write (kernel-only, physical)
+    wire [31:0] dmem_addr_final = lat_busy       ? lat_mem_addr :  // LAT fields and links (kernel-only, physical)
+                                   hl_mem         ? hl_addr :       // HOP SENDL read / RECVL write (kernel-only, physical)
                                    rx_mem         ? rx_addr :       // REUNIT load / store (kernel-only, physical)
                                    su3_mem_rd      ? su3_addr :      // SU3MUL matrix fetch (kernel-only, physical)
                                    su_mw           ? su_mw_addr :    // LINKMUL result write (kernel-only, physical)
@@ -1900,6 +1916,25 @@ module cpu_core #(
         .result(cim_result), .bad(cim_bad), .stall(cim_stall)
     );
 
+    // ==================== LAT: quarks on the lattice (v2.6) ====================
+    // Staggered fermions with SU(LAT_NC) links (rtl/lat.v, docs/ISA.md
+    // "LAT"): the Dirac operator on a whole field, AXPY, DOT and DIV - what
+    // a conjugate-gradient solver is made of. Kernel-only (physical memory),
+    // ILLEGAL on a bad base or overlap, stalls the core; DOT/DIV write N[a]
+    // on the terminal cycle. External IRQs are deferred (any_trap below).
+    lat #(.NC(LAT_NC), .DMEM_BYTES(DATA_MEM_WORDS * 4), .UART_LO(UART_TX_ADDR), .UART_HI(UART_RX_READY_ADDR + 32'd4)) latb (
+        .clk(clk), .reset(reset), .en(!halted_r && !fa_wait),
+        .active(is_lat), .dec_trap(dec_trap),
+        .funct(lat_funct), .f1(lat_f1), .f2(lat_f2), .l1(lat_l1),
+        .pa(n_porta_data), .pb(n_portb_data), .pc(n_portc_data),
+        .bad(lat_bad), .stall(lat_stall), .busy(lat_busy), .need_mass(lat_need_mass),
+        .mem_addr(lat_mem_addr), .mem_we(lat_we), .mem_wdata(lat_wdata), .mem_rdata(dmem_rdata),
+        .mul_a(lat_mul_a), .mul_b(lat_mul_b), .add_a(lat_add_a), .add_b(lat_add_b), .add_sub(lat_add_sub),
+        .mul_res(q_mul_result), .add_res(q_addsub_result),
+        .div_req(lat_div_req), .div_a(lat_div_a), .div_b(lat_div_b), .div_res(fp_div_result), .div_done(fp_div_done),
+        .result(lat_result)
+    );
+
     // ==================== Memory tagging (v2.1 step 1, MTE-style) ====================
     // One 4-bit allocation tag per 16-byte granule of the private data
     // memory. A LOAD/STORE to private memory must carry the same tag in
@@ -1969,7 +2004,7 @@ module cpu_core #(
     // is set.
     data_mem #(.MEM_WORDS(DATA_MEM_WORDS), .SYNC_READ(1)) dmem (
         .clk(clk), .addr(dmem_addr_final),
-        .wdata(hl_wr ? hop_mb_data[hop_dir] : rx_st ? rx_s[rx_k] : su_mw ? su_mw_data : store_value),
+        .wdata(lat_we ? lat_wdata : hl_wr ? hop_mb_data[hop_dir] : rx_st ? rx_s[rx_k] : su_mw ? su_mw_data : store_value),
         // !mmu_walk_active blocks a STORE's write from landing during
         // the walker's own PTE-fetch cycle; !mmu_stall additionally
         // blocks it during S_FILL (mmu.v's walk_active has already
@@ -1977,7 +2012,7 @@ module cpu_core #(
         // pending STORE's we must not fire against that stale address,
         // exactly the subtlety rv32i_core/rtl/mmu.v's own module header
         // documents as a real historical bug there).
-        .we((is_store && !is_shared_access && !is_uart_addr && !mmu_walk_active && !mmu_stall && !tag_fault) || su_mw || rx_st || hl_wr),
+        .we((is_store && !is_shared_access && !is_uart_addr && !mmu_walk_active && !mmu_stall && !tag_fault) || su_mw || rx_st || hl_wr || lat_we),
         .rdata(dmem_rdata)
     );
 
@@ -2016,7 +2051,7 @@ module cpu_core #(
     // lives HERE, not in control_unit.v - keeps that module a pure
     // function of `instr` alone (confirmed by design review: no other
     // module needs to know the CPU's runtime state just to decode).
-    wire priv_violation = (is_rft || is_mvsr || is_ptb || is_su3mul || is_plaq || is_linkmul || is_reunit || is_sweep || (is_hop && hop_funct[1]) || (is_mtag && mtag_funct != 2'b00)) &&
+    wire priv_violation = (is_rft || is_mvsr || is_ptb || is_su3mul || is_plaq || is_linkmul || is_reunit || is_sweep || (is_hop && hop_funct[1]) || (is_mtag && mtag_funct != 2'b00) || is_lat) &&
                           (mode_r == MODE_USER); // SU3MUL/STG/LDG address physical memory directly
     // Exceptions are never maskable by ie_r (a real bug in kernel code
     // shouldn't be silently swallowed) - only the external-IRQ cause
@@ -2085,7 +2120,7 @@ module cpu_core #(
     // reproducibility.
     // STRING (v2.0) gets the same deferral: its write commits on the
     // terminal cycle, so an IRQ there would make RFT redo it.
-    wire any_trap  = sync_trap || (irq_taken && !is_load && !is_store && !is_qhad && !is_qcnot && !is_qmeasure && !is_string && !is_su3mul && !is_plaq && !is_linkmul && !is_reunit && !is_sweep && !is_hop && !is_regge && !is_metro && !is_cim);
+    wire any_trap  = sync_trap || (irq_taken && !is_load && !is_store && !is_qhad && !is_qcnot && !is_qmeasure && !is_string && !is_su3mul && !is_plaq && !is_linkmul && !is_reunit && !is_sweep && !is_hop && !is_regge && !is_metro && !is_cim && !is_lat);
 
     wire [2:0] next_cause = (illegal || data_illegal) ? CAUSE_ILLEGAL :
                              is_syscall     ? CAUSE_SYSCALL :
@@ -2117,6 +2152,7 @@ module cpu_core #(
                          (is_plaq || is_sweep) ? su_tr_r :
                          is_hop    ? hop_mb_data[hop_dir] : // RECV
                          is_cim    ? cim_result :
+                         is_lat    ? lat_result :
                          is_metro  ? mx_result :
                          is_load   ? effective_dmem_rdata :
                          (is_jal || is_jalr) ? (pc_r + 32'd4) :

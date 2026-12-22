@@ -1,0 +1,30 @@
+# AxISA v2.6: an external IRQ arriving while LAT.DSLASH runs (see
+# tb/tb_trap_irq_lat.v's +IRQ_PHASE: its decode cycle, the finalize of a
+# middle row, or its terminal cycle). The testbench preloads unit links at
+# 0x0, chi at 0x400 and m = 0.5 at 0x380; [0x800] = D chi must be complete
+# and exact in every phase, and EPC = 0x2C, the instruction after it.
+    ADDI N1, N0, 1
+    MTSIE N1
+    ADDI N1, N0, 1
+    MTSMODE N1
+    ADDI N1, N0, 0x1C       # continue's address (word index 7)
+    MTEPC N1
+    RFT
+
+continue:
+    ADDI N1, N0, 0x400       # word index 7, addr 0x1C - chi
+    LOAD N4, N0, 0x380       # addr 0x20 - m
+    ADDI N3, N0, 0x800       # addr 0x24 - out
+    LAT.DSLASH N3, N1, N0, N4, 2   # addr 0x28 - links at N0 = 0; irq_in pulses inside
+    ADDI N6, N0, 1           # addr 0x2C - must NOT commit before the deferred IRQ fires
+finish:
+    ADDI N7, N0, 77          # addr 0x30
+    HALT N7
+
+.org 0x200
+handler:
+    MFCAUSE N3               # n3 = cause (expect 2 = external IRQ)
+    MFEPC N4                 # n4 = epc (expect 0x2C - proves DSLASH completed first)
+    ADDI N5, N0, 0x30        # finish
+    MTEPC N5
+    RFT

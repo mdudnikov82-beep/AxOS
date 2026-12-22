@@ -1,4 +1,4 @@
-# AxISA v2.5 — Instruction Set Architecture Specification
+# AxISA v2.6 — Instruction Set Architecture Specification
 
 A from-scratch 32-bit ISA (not RISC-V, not derived from it) built
 around quantum chromodynamics (QCD). This document is the single
@@ -77,6 +77,13 @@ cores' data off that path:
 
 **v2.3 is complete.**
 
+**v2.6** — the quarks: everything above moves and measures the gluon
+field; v2.6 puts quarks in it. `LAT` applies the lattice Dirac operator
+to a whole field and gives a program the vector operations a
+conjugate-gradient solver is made of, with the number of colors `N` as a
+hardware parameter (3 is QCD). An AxISA program now computes a quark
+propagator and the pion correlator from it (see `LAT` below).
+
 **Breaking change in step 1:** GLUON's encoding and semantics changed
 completely (see below). v0.1 GLUON programs must be rewritten.
 
@@ -151,6 +158,7 @@ bit range across classes, to keep decode simple).
 | `11010`          | SWEEP    | lattice QCD: average plaquette of a whole periodic L×L lattice (v2.3) |
 | `11011`          | HOP      | nearest-neighbour links: `SEND`/`RECV` a word, `SENDL`/`RECVL` an 18-word link (v2.3) |
 | `11100`          | CIM      | compute-in-memory: 64 words that add, compare and sum themselves (v2.4); an 8×8 lattice that solves a particle's equation (v2.5) |
+| `11101`          | LAT      | quarks on the lattice: staggered Dirac operator with SU(N) links, AXPY, DOT, DIV — a CG solver (v2.6) |
 | others           | —        | reserved for v0.2+                        |
 
 ### ALUR — `opcode[31:27] bank[26:25] funct[24:21] rd[20:18] rs1[17:15] rs2[14:12] (unused[11:0])`
@@ -1159,7 +1167,7 @@ vector is deferred until that stops being true).
 
 Cause codes (3 bits, in the `CAUSE` special register):
 `000`=illegal instruction, `001`=`SYSCALL`, `010`=external interrupt,
-`011`=privilege violation (`RFT`/`MVSR`/`PTB`/`SU3MUL`/`PLAQ`/`LINKMUL`/`REUNIT`/`SWEEP`/`HOP SENDL`/`HOP RECVL` executed in user mode),
+`011`=privilege violation (`RFT`/`MVSR`/`PTB`/`SU3MUL`/`PLAQ`/`LINKMUL`/`REUNIT`/`SWEEP`/`HOP SENDL`/`HOP RECVL`/`LAT` executed in user mode),
 `100`=page fault (see "Virtual memory" below), `101`=tag fault (v2.1, see "Memory tagging"), `110`-`111` reserved.
 
 **Illegal instruction** reuses the ALREADY-EXISTING `illegal` decode
@@ -1195,7 +1203,7 @@ waiting for `bus_grant` (see `SHARED_MEM_BASE`) is held pending and
 only actually redirects `pc` once the stall clears - the stalled
 access is never aborted mid-flight, so interrupt latency is bounded by
 stall duration rather than needing a new "abort a grant" concept. The
-same deferral applies to an in-flight `QHAD`/`QCNOT`/`QMEASURE`/`STRING`/`SU3MUL`/`PLAQ`/`LINKMUL`/`REUNIT`/`SWEEP`/`HOP`/`METRO`/`REGGE` (see
+same deferral applies to an in-flight `QHAD`/`QCNOT`/`QMEASURE`/`STRING`/`SU3MUL`/`PLAQ`/`LINKMUL`/`REUNIT`/`SWEEP`/`HOP`/`METRO`/`REGGE`/`CIM`/`LAT` (see
 above) - an IRQ arriving anywhere during the sequence (12 cycles for
 `QHAD`, 5 for `QCNOT`, ~108 for `QMEASURE`), including exactly on its terminal
 write cycle, is held pending until the whole sequence completes, not
@@ -1498,6 +1506,137 @@ own digit, no copy on step 0; ADDAT's word gate, an illegal MULS
 starting, the `ext` bit). Against
 ordinary code on the same core: 71× fewer cycles per sweep
 (`hardware/bench/README.md`, "A lattice propagator").
+
+## LAT — quarks on the lattice (v2.6)
+
+`opcode[31:27] funct[26:24] a[23:21] b[20:18] c[17:15] d[14:12] L−1[11:10] f1[9] f2[8] (unused[7:0])`
+
+Lattice QCD spends almost all of its time on one job: solving the quark
+equation `D G = b` on a fixed gluon field, where `D` is the lattice
+**Dirac operator** and `b` a source; `G` is the quark **propagator**,
+and hadron masses come from products of propagators. `LAT` does this
+for **staggered (Kogut–Susskind) fermions** — the formulation of the
+MILC collaboration's QCD runs: one color vector of `N` complex numbers
+per site, no spin index (it is spread over the lattice), and the Dirac
+gamma matrices become signs `η`:
+
+```
+(D χ)(x) = m χ(x) + ½ Σ_μ η_μ(x) [ U_μ(x) χ(x+μ̂) − U_μ(x−μ̂)† χ(x−μ̂) ]
+η_0(x) = 1,  η_1(x) = (−1)^x
+```
+
+on an `L×L` lattice (`L` = 1…4; `μ = 0` is space, `x`, periodic; `μ = 1`
+is time, `y`, **antiperiodic** — the boundary condition fermions get).
+That is two-dimensional QCD (QCD₂, 't Hooft's model: it confines and has
+mesons); four dimensions need more memory than the 8 KB the core has.
+`D = m + K` with `K` anti-Hermitian, so `D† = m − K`: a sign.
+
+**`N` is a hardware parameter**, `cpu_core #(.LAT_NC(N))`, default 3.
+N = 2, 3 and 4 are all tested; the older `SU3MUL`/`PLAQ`/`LINKMUL`/
+`REUNIT`/`SWEEP` stay SU(3) (their sequencer is built around three
+colors), and at N = 3 `LAT` reads the same link layout as `SWEEP`.
+
+| `funct` | Assembler | Effect |
+|---|---|---|
+| `000` | `LAT.DSLASH a, b, c, d, L` | field `[N[a]] = D [N[b]]`, links at `N[c]`, mass `N[d]`; `LAT.DSLASHD` (`f1` = 1): `D†` |
+| `001` | `LAT.AXPY a, b, c, L` | `y = y + N[b]·x`, `y` at `N[a]`, `x` at `N[c]`; `LAT.AXMY` (`f1`): `y − N[b]·x`; `LAT.XPAY` (`f2`): `y = x + N[b]·y`; `LAT.XMAY` (both): `y = x − N[b]·y` |
+| `010` | `LAT.DOT a, b, c, L` | `N[a] = Σ Re(x̄·y)`, `x` at `N[b]`, `y` at `N[c]`; `LAT.DOTT` (`f2`): only `L` sites — one time slice |
+| `011` | `LAT.DIV a, b, c` | `N[a] = N[b] / N[c]` (on `fp_div`) |
+| `100`–`111` | — | reserved: `ILLEGAL` |
+
+- **Layouts (binary32 words).** A field: site `s = yL + x`, color `c` at
+  words `2(Ns + c)` (Re) and `+1` (Im). Links: `U_μ(x, y)` at words
+  `2N²(2s + μ)`, element `(r, c)` at `2(Nr + c)`, `+1` — `SWEEP`'s layout
+  when `N = 3`. All numbers are binary32, like the FPU's.
+- **Checks on the decode cycle** (else `ILLEGAL`, nothing changes): every
+  field and the links must be word-aligned and lie in private memory
+  without touching the UART window (`0x1000–0x100B`) — wholly below it or
+  wholly above it; `DSLASH`'s output may not overlap its input or the
+  links (it writes while it still reads); `AXPY`'s `x` and `y` are the
+  same field or disjoint. **Kernel mode only** (privilege violation in
+  user mode): it reads and writes physical memory. External IRQs are
+  deferred until it finishes; `DOT`/`DIV` write `N[a]` on the terminal
+  cycle.
+- **Exact rounding order** (`tools/lat_model.py`, so the tests compare
+  bits). `DSLASH`, per site (x fastest) and color `i`: one complex
+  accumulator from `+0`; hops in the order `μ = 0` forward, `μ = 0`
+  backward, `μ = 1` forward, `μ = 1` backward; in each, `j = 0…N−1`, the
+  term `u·χ_j` with `SU3MUL`'s rounding (`u = U[i][j]` forward,
+  `conj(U[j][i])` backward), added or — when its sign `η·(boundary)` is
+  negative — subtracted. Then `out_i = fl(fl(m·χ_i) ± fl(0.5·acc))`
+  (`−` for `D†`). `DOT`: `acc = fl(acc + fl(fl(x_re·y_re) + fl(x_im·y_im)))`
+  from `+0`. `AXPY`: per word, `fl(y ± fl(α·x))` (XPAY: `fl(x ± fl(α·y))`).
+- **Timing.** `DSLASH` and `DOT` share a pipeline that issues one complex
+  multiply-accumulate every 4 cycles (memory, multiplier and adder slots
+  never collide), a `DSLASH` row then finalizes while the pipeline
+  drains; `AXPY` issues one word every 4 cycles.
+
+  | | cycles | SU(3), 4×4 |
+  |---|---|---|
+  | `DSLASH` | `3 + L²N·(4(4N−1) + 21)` | 3,123 |
+  | `AXPY` | `4(2NL² − 1) + 9` | 389 |
+  | `DOT` / `DOTT` | `4(n − 1) + 15`, `n = NL²` / `NL` complex words | 203 / 59 |
+  | `DIV` | 53 | 53 |
+
+**A conjugate-gradient solver** is then just a loop. `D D†` is Hermitian
+and positive, so CG solves `D D† y = b`, and `G = D† y`; a float
+comparison is an integer one on the bits, because `|r|²` is positive:
+
+```
+cg:  LOAD N7, N0, tol
+     BLTU N5, N7, done          # |r|² < tol
+     LAT.DSLASHD N3, N1, N2, N4, 4   # t  = D† p
+     LAT.DSLASH  N1, N3, N2, N4, 4   # Ap = D t
+     LAT.DOT N7, N3, N3, 4           # p·Ap = |t|²
+     LAT.DIV N7, N5, N7              # α = rr / p·Ap
+     LAT.AXPY y, α, p   /   LAT.AXMY r, α, Ap
+     LAT.DOT rr', r, r  /   LAT.DIV β = rr' / rr
+     LAT.XPAY p, β, r                # p = r + β p
+     ...
+```
+
+(the generated program, with every base address, is
+`sw/lat_cg_N3.axasm`). About 7,950 cycles per iteration at SU(3) on 4×4.
+
+**The pion.** With a point source at site 0 in color `c`, the pion
+correlator is `C(t) = Σ_c Σ_x |G_c(x, t)|²` — one `LAT.DOTT` per time
+slice. `tools/gen_lat_cg.py` generates a program that does this for a
+random SU(N) gluon field `U`, for the same field after a random gauge
+transformation `g(x)` (`g = 1` at the source), and for the free field
+`U = 1` (the program writes those links itself); at N = 3 it also
+measures `U`'s plaquette with `SWEEP`. It checks the physics in float64:
+
+| | SU(3), 4×4 | SU(2), 4×4 | SU(4), 2×2 |
+|---|---|---|---|
+| CG iterations per color, `|r|² < 10⁻¹²` | 20 | 8 | 8 |
+| `|D G − b|` (float64 on the binary32 `G`) | ≤ 5.8·10⁻⁷ | ≤ 3.8·10⁻⁷ | ≤ 2.9·10⁻⁷ |
+| `C(t)` after the gauge transformation | same to 2.5·10⁻⁷ | 2.4·10⁻⁷ | 2.7·10⁻⁷ |
+| free `C(t)` against the exact solution | 5.0·10⁻⁸ | 5.0·10⁻⁸ | 7.1·10⁻⁸ |
+
+Gauge invariance is the real test of the wiring: a wrong sign, a missing
+conjugate or a link read from the wrong site keeps the solver converging
+but changes `C(t)` under `g(x)`. (`m = 0.5`. A 4×4 lattice is far too
+small to measure a pion mass — the effective mass is printed, not
+claimed.)
+
+**Tested.** `tb/tb_lat_unit.v` runs `rtl/lat.v` alone with the core's
+FPU against the model: 63 operations at each N = 2, 3, 4 (D and D†,
+masses 0, negative, all `L`, the slices at both ends, in-place AXPY,
+5 divisions, 8 `ILLEGAL` cases and the two legal edges next to the UART
+window), every memory word, result and cycle count. `tb/tb_lat.v` does
+every operation through the core at N = 2, 3, 4 with 4 traps;
+`tb/tb_trap_irq_lat.v` an IRQ on `DSLASH`'s decode cycle, a middle row
+and its terminal cycle. `tb/tb_lat_cg.v` runs the whole CG program and
+checks **every word of memory** — propagators, correlators, iteration
+counts, the plaquette — bit for bit: SU(2) on 4×4 and SU(4) on 2×2 in
+`python run_sim.py`, SU(3) on 4×4 (1.1 M cycles) in `run_sim.py --long`.
+Mutation testing: 18 of 18 killed (`η` from the wrong coordinate,
+periodic time, no conjugate on the backward hop, hop order, `DOTT` over
+the whole field, AXPY's minus and XPAY bits, the `D†` bit, an
+accumulator not cleared per row, an overlap allowed, `DOT` subtracting,
+finalize two cycles early, no wrap in `x`, `χ`'s Im never read; `LAT` in
+user mode, an IRQ not deferred, operand `c` or the mass from the wrong
+register).
 
 ## Memory tagging (v2.1 step 1, MTE-style)
 
