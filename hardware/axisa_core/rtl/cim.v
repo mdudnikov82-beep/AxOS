@@ -19,7 +19,8 @@
 //   7 SUMF   nd = sum of the flagged w[i], 3 cycles
 // v2.5 - the 64 words as a periodic 8x8 lattice, i = 8y + x:
 //   8 NBR    w[x,y] = w[x-1,y] + w[x+1,y] + w[x,y-1] + w[x,y+1]
-//            (mod 8 - a torus; every word at once, from the old values), 4 cycles
+//            (mod 8 - a torus; every word at once, from the old values),
+//            1 + 32/NBR_DIGIT cycles (9 with 4-bit digits)
 //   9 MULS   w[i] = floor(w[i] * c / 2^16), c = nt[15:0] (Q0.16, 0 <= c < 1),
 //            16 cycles  (nt[31:16] != 0 -> ILLEGAL)
 //  10 ADDAT  w[ns] += nt, one word        (ns >= 64 -> ILLEGAL)
@@ -31,6 +32,17 @@
 // not trapped); NBR/MULS work in the accumulators `a` while the core is
 // stalled and write the words on their last cycle, which is the commit.
 //
+// NBR is digit-serial: a word does not see its neighbours' whole 32-bit
+// values, only NBR_DIGIT bits of them per cycle. Step 0 copies every word
+// into its accumulator; each later step, every accumulator shifts right
+// by one digit, its lowest digit going out to the four neighbours, and
+// the digit of the sum (four incoming digits + a 2-bit carry) coming in
+// at the top. After 32/NBR_DIGIT steps the accumulator holds the sum mod
+// 2^32 - bit for bit what a 32-bit adder gives. Why: with whole words a
+// word takes 4 x 32 wires from four other words (8,192 across the block,
+// the torus' wrap-around ones spanning it), and on sky130 that did not
+// route (GRT-0118 twice, 2026-12-18/19); 4-bit digits need 16 per word.
+//
 // Clock gating (clock_gate.v): each word, the flags, the accumulators and
 // each SUM tree level get the clock only in a cycle that writes them -
 // PUT/ADDAT wake one word, ADD/NBR/MULS all 64, FINDEQ/FINDLT the flags,
@@ -38,7 +50,9 @@
 // CIM its flip-flops see no clock edge at all.
 `timescale 1ns/1ps
 
-module cim (
+module cim #(
+    parameter NBR_DIGIT = 4      // bits a word gets from each neighbour per NBR cycle: 1, 2, 4, 8, 16 or 32
+) (
     input  wire        clk,
     input  wire        reset,
     input  wire        active,   // a CIM instruction is in the execute cycle
@@ -52,6 +66,7 @@ module cim (
     output wire        stall     // SUM/SUMF/NBR/MULS still working
 );
     localparam WORDS = 64;
+    localparam D = NBR_DIGIT, NDIG = 32 / NBR_DIGIT;
     localparam F_PUT = 4'd0, F_GET = 4'd1, F_ADD = 4'd2, F_FINDEQ = 4'd3,
                F_FINDLT = 4'd4, F_FIRST = 4'd5, F_SUM = 4'd6, F_SUMF = 4'd7,
                F_NBR = 4'd8, F_MULS = 4'd9, F_ADDAT = 4'd10;
@@ -62,24 +77,24 @@ module cim (
 
     // ---- the NBR / MULS sequencer ----
     // step 0 is the instruction's first cycle (from idle); the last step
-    // (3 for NBR, 15 for MULS) is the commit cycle that writes the words.
+    // (NDIG for NBR, 15 for MULS) is the commit cycle that writes the words.
     wire       is_nbr  = active && (funct == F_NBR);
     wire       is_muls = active && (funct == F_MULS);
     wire       is_seq  = is_nbr || is_muls;
     reg        sq_busy;
-    reg  [3:0] sq_k;
-    wire [3:0] step    = sq_busy ? sq_k : 4'd0;
-    wire [3:0] last    = is_nbr ? 4'd3 : 4'd15;
+    reg  [5:0] sq_k;
+    wire [5:0] step    = sq_busy ? sq_k : 6'd0;
+    wire [5:0] last    = is_nbr ? NDIG[5:0] : 6'd15;
     wire       sq_last = (step == last);
     // a MULS with an illegal c traps instead: it must not start (or stall)
     wire       sq_go   = is_seq && !sq_busy && run && !bad;
     always @(posedge clk or posedge reset) begin
         if (reset) begin
-            sq_busy <= 1'b0; sq_k <= 4'd0;
+            sq_busy <= 1'b0; sq_k <= 6'd0;
         end else if (run) begin
-            if (sq_go)                  begin sq_busy <= 1'b1; sq_k <= 4'd1; end
+            if (sq_go)                  begin sq_busy <= 1'b1; sq_k <= 6'd1; end
             else if (sq_busy && sq_last) sq_busy <= 1'b0;
-            else if (sq_busy)            sq_k <= sq_k + 4'd1;
+            else if (sq_busy)            sq_k <= sq_k + 6'd1;
         end
     end
 
@@ -87,25 +102,28 @@ module cim (
     // One 33-bit adder per word does every job:
     //   ADD/ADDAT  w + val           FINDLT  w - val (the sign of the
     //   difference, corrected for overflow, is w < val, signed)
-    //   NBR        a + w[neighbour k]  (step 0: 0 + w[neighbour 0])
     //   MULS       a + (c_k ? w : 0)   (step 0: 0 + ...); a = sum >>> 1
+    // (NBR has its own small digit adder, below.)
     // MULS takes c's bits lowest first; after 16 halvings a holds exactly
     // floor(w * c / 2^16) - each step's floor composes into the total's.
     wire sub = !(funct == F_ADD || funct == F_ADDAT);
     wire [31:0] opnd = sub ? ~val : val;
-    wire        c_k  = val[step];
+    wire        c_k  = val[step[4:0]];
     wire [WORDS-1:0] eq, lt;
     wire [32:0] sum33 [0:WORDS-1];
+    wire [D+1:0] dsum [0:WORDS-1];   // NBR: this step's digit sum, with its carry out
+    wire [1:0]  cy   [0:WORDS-1];    // NBR: the carry into it
     genvar gi;
     generate
         for (gi = 0; gi < WORDS; gi = gi + 1) begin: g_cmp
             localparam X = gi % 8, Y = gi / 8;
             localparam N0 = 8 * Y + (X + 7) % 8, N1 = 8 * Y + (X + 1) % 8,
                        N2 = 8 * ((Y + 7) % 8) + X, N3 = 8 * ((Y + 1) % 8) + X;
-            wire [31:0] nb = (step[1:0] == 2'd0) ? w[N0] : (step[1:0] == 2'd1) ? w[N1] :
-                             (step[1:0] == 2'd2) ? w[N2] : w[N3];
-            wire [31:0] xa = !is_seq ? w[gi] : (step == 4'd0) ? 32'd0 : a[gi];
-            wire [31:0] yb = !is_seq ? opnd  : is_nbr ? nb : (c_k ? w[gi] : 32'd0);
+            // the neighbours' lowest accumulator digits: at step k their digit k-1
+            assign dsum[gi] = {2'd0, a[N0][D-1:0]} + {2'd0, a[N1][D-1:0]} +
+                              {2'd0, a[N2][D-1:0]} + {2'd0, a[N3][D-1:0]} + {{D{1'b0}}, cy[gi]};
+            wire [31:0] xa = !is_seq ? w[gi] : (step == 6'd0) ? 32'd0 : a[gi];
+            wire [31:0] yb = !is_seq ? opnd  : (c_k ? w[gi] : 32'd0);
             wire        ci = !is_seq && sub;
             wire [32:0] r  = {xa[31], xa} + {yb[31], yb} + {32'd0, ci};
             assign sum33[gi] = r;
@@ -206,6 +224,14 @@ module cim (
     generate
         for (gi = 0; gi < WORDS; gi = gi + 1) begin: g_word
             reg  [31:0] q, acc;
+            reg  [1:0]  carry;
+            // NBR: the accumulator one digit on, the sum's digit coming in on top
+            wire [31:0] shifted;
+            if (D == 32) begin: g_whole
+                assign shifted = dsum[gi][31:0];
+            end else begin: g_digit
+                assign shifted = {dsum[gi][D-1:0], acc[31:D]};
+            end
             wire en = commit && (funct == F_ADD || funct == F_NBR || funct == F_MULS ||
                                  ((funct == F_PUT || funct == F_ADDAT) && wi == gi));
             wire gck, gck_a;
@@ -215,12 +241,18 @@ module cim (
                 if (reset)   q <= 32'd0;
                 else if (en) q <= (funct == F_PUT)  ? val :
                                   (funct == F_MULS) ? sum33[gi][32:1] :
-                                                      sum33[gi][31:0];   // ADD, ADDAT, NBR
+                                  (funct == F_NBR)  ? shifted :
+                                                      sum33[gi][31:0];   // ADD, ADDAT
             end
             always @(posedge gck_a or posedge reset) begin
-                if (reset)     acc <= 32'd0;
-                else if (en_a) acc <= is_muls ? sum33[gi][32:1] : sum33[gi][31:0];
+                if (reset) begin
+                    acc <= 32'd0; carry <= 2'd0;
+                end else if (en_a) begin
+                    acc   <= is_muls ? sum33[gi][32:1] : (step == 6'd0) ? q : shifted;
+                    carry <= (step == 6'd0) ? 2'd0 : dsum[gi][D+1:D];
+                end
             end
+            assign cy[gi] = carry;
             assign w[gi] = q;
             assign a[gi] = acc;
         end

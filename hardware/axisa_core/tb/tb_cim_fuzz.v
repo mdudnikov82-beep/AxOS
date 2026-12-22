@@ -84,7 +84,7 @@ module tb_cim_fuzz;
             commit = !bad;
             // SUM/SUMF/NBR/MULS: wait out the stall cycles (the CPU would be frozen)
             stalls = 0;
-            want_stalls = (funct == 6 || funct == 7) ? 2 : (funct == 8) ? 3 : (funct == 9 && !bad) ? 15 : 0;
+            want_stalls = (funct == 6 || funct == 7) ? 2 : (funct == 8) ? dut.NDIG : (funct == 9 && !bad) ? 15 : 0;
             while (stall) begin
                 commit = 0;
                 @(negedge clk);

@@ -150,10 +150,13 @@ floor arithmetic. Both results equal the Q16.16 model bit for bit
 
 | job | von Neumann | CIM | |
 |---|---|---|---|
-| one sweep, 64 sites | 1,857 cycles (per site: 4 LOAD + 3 ADD + 17 for the multiply + STORE) | 21 (`CIM.NBR` 4 + `CIM.ADDAT` 1 + `CIM.MULS` 16) | **88×** |
+| one sweep, 64 sites | 1,857 cycles (per site: 4 LOAD + 3 ADD + 17 for the multiply + STORE) | 26 (`CIM.NBR` 9 + `CIM.ADDAT` 1 + `CIM.MULS` 16) | **71×** |
 
 The classic code also needs its 16,000 instructions in memory (a loop
 would be smaller and slower); the CIM version is three instructions.
+Until 2026-12-22 `CIM.NBR` took 4 cycles (21 per sweep, 88×), adding
+whole 32-bit neighbours; that wiring did not route on sky130, so it now
+passes 4-bit digits (9 cycles, `docs/ISA.md`).
 Area, clock rate and energy for v2.5 come from the next sky130 run.
 
 Run (from `hardware/bench`):

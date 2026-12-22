@@ -208,7 +208,7 @@ module tb_cim_prop;
             check(irq_seen, 1, "the IRQ was pulsed inside the op");
             check(w(32'h380), op_pc + ((irq_op == 8) ? 12 : 4), "IRQ taken after the CIM group");
             check(w(32'h384), 32'h00FE2AC2, "w[0] untouched by ILLEGAL ops");
-            check(stall_cycles, 9915, "stall cycles: 3 per NBR, 15 per MULS");
+            check(stall_cycles, 12665, "stall cycles: 8 per NBR, 15 per MULS");
             check(early_writes, 0, "no N write while CIM stalls");
             $display("%0d checks passed", passes);
         end
