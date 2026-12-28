@@ -11,17 +11,17 @@ on:
   workflow_dispatch:
 
 jobs:
-  synth:
+  # The flow no longer fits one hosted job (GitHub's ceiling is 360 min):
+  # 2026-12-22 it reached KLayout DRC at 330 min, 2026-12-28 (with LAT and
+  # the post-GRT hold repair) detailed routing alone was still running at
+  # 330 min. So it is split in two jobs of up to 6 h each: pnr1 runs
+  # OpenLane through global routing and its timing repair, pnr2 resumes the
+  # same run directory at detailed routing (OpenLane resumes from the
+  # newest state_out.json by mtime - tar keeps the mtimes, which a plain
+  # artifact upload/download would not).
+  pnr1:
     runs-on: ubuntu-22.04
-    # The full (unpruned) core takes ~2h+ in OpenLane alone - detailed
-    # routing by itself took 34 min on 2026-10-28, and that run hit the
-    # old 120-minute limit at the antenna check, one of the last steps.
-    # 360 = GitHub's ceiling for hosted runners. With CIM (v2.4) the core
-    # is a third bigger and the 2026-11-24 run hit the old 300 during
-    # Magic DRC; the flow step itself stops at 330 so the metrics, worst
-    # paths and the run-directory upload below still get their minutes.
     timeout-minutes: 360
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,13 +58,115 @@ jobs:
           python3 sw/asm_test1.py sw/test1.hex
           ls -la sw/test1.hex
 
-      - name: OpenLane2 flow - AxISA cpu_core.v under sky130
+      - name: OpenLane2 flow, part 1 - synthesis through global routing + post-GRT timing repair
         working-directory: hardware/axisa_core/asic
         timeout-minutes: 330
         run: |
           nix run --accept-flake-config \
             github:efabless/openlane2#openlane -- \
             --pdk-root "$HOME/.volare" \
+            --to OpenROAD.STAMidPNR-3 \
+            config.json
+
+      - name: Key metrics (always - even if the flow failed or was cut short)
+        if: always()
+        working-directory: hardware/axisa_core/asic
+        run: |
+          RUN_DIR=$(ls -td runs/RUN_* 2>/dev/null | head -1)
+          [ -z "$RUN_DIR" ] && { echo "no run directory"; exit 0; }
+          # final/metrics.json exists only if the whole flow finished; otherwise
+          # use the newest step's state_out.json (same metrics, as far as it got)
+          M="$RUN_DIR/final/metrics.json"
+          [ -f "$M" ] || M=$(ls -t "$RUN_DIR"/*/state_out.json 2>/dev/null | head -1)
+          echo "metrics from: $M"
+          python3 - "$M" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          m = d.get("metrics", d)
+          keys = [k for k in m if any(t in k for t in (
+              "timing__setup__ws", "timing__setup__wns", "timing__hold__ws", "timing__setup_vio__count",
+              "timing__hold_vio__count", "design__die__area", "design__core__area", "design__instance__count",
+              "design__instance__area", "design__instance__utilization", "route__drc_errors",
+              "antenna__violating", "magic__drc_error", "design__lvs_error", "clock__skew"))]
+          for k in sorted(keys):
+              print(f"{k:70s} {m[k]}")
+          PY
+
+      - name: Pack the run directory for part 2 (tar keeps mtimes)
+        working-directory: hardware/axisa_core/asic
+        run: |
+          tar -czf pnr1-runs.tgz runs
+          ls -la pnr1-runs.tgz
+
+      - name: Upload part 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: axisa-pnr1-runs
+          path: hardware/axisa_core/asic/pnr1-runs.tgz
+          retention-days: 3
+
+  pnr2:
+    needs: pnr1
+    runs-on: ubuntu-22.04
+    # 360 = GitHub's ceiling for hosted runners; the flow step stops at 330
+    # so the metrics, worst paths and the run-directory upload still run.
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Nix build cache (this project's own GH Actions cache, separate from OpenLane's Cachix)
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Cache the sky130 PDK (volare) - avoid re-hitting GitHub's release API every dispatch
+        # A real, repeated failure (not guessed): "403 rate limit exceeded" from
+        # https://api.github.com/repos/efabless/volare/releases/... - every
+        # dispatch was re-downloading the whole PDK from GitHub's release API
+        # with no caching, and enough dispatches in a short window (this
+        # bisection) exhausted GitHub's anonymous rate limit. Keyed loosely
+        # (not on an exact PDK commit hash, which isn't known ahead of a run) -
+        # a stale cache just means volare re-fetches whatever's missing, same
+        # as no cache at all, so this can't make a run WORSE, only faster/less
+        # rate-limited when it hits.
+        uses: actions/cache@v4
+        with:
+          path: ~/.volare
+          key: volare-pdk-sky130-v1
+
+      - name: Show runner resources
+        run: |
+          df -h .
+          free -h
+
+      - name: Generate sw/test1.hex (gitignored - *.hex, must be built fresh)
+        working-directory: hardware/axisa_core
+        run: |
+          python3 sw/asm_test1.py sw/test1.hex
+          ls -la sw/test1.hex
+
+      - name: Download part 1
+        uses: actions/download-artifact@v4
+        with:
+          name: axisa-pnr1-runs
+          path: hardware/axisa_core/asic
+
+      - name: Unpack part 1
+        working-directory: hardware/axisa_core/asic
+        run: |
+          tar -xzf pnr1-runs.tgz && rm pnr1-runs.tgz
+          ls -t runs/RUN_*/*/state_out.json | head -1
+
+      - name: OpenLane2 flow, part 2 - detailed routing to signoff (resumes part 1's run)
+        working-directory: hardware/axisa_core/asic
+        timeout-minutes: 330
+        run: |
+          nix run --accept-flake-config \
+            github:efabless/openlane2#openlane -- \
+            --pdk-root "$HOME/.volare" \
+            --last-run --from OpenROAD.DetailedRouting \
             config.json
 
       - name: Key metrics (always - even if the flow failed or was cut short)
